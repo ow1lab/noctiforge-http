@@ -37,7 +37,7 @@ impl Config {
     }
 
     fn validate(&mut self) -> anyhow::Result<()> {
-        let uri: axum::http::Uri = self
+        let uri: http::Uri = self
             .scheduler_endpoint
             .parse()
             .context("invalid scheduler endpoint")?;
@@ -53,9 +53,9 @@ impl Config {
         );
         let mut routes = HashSet::new();
         for route in &mut self.routes {
-            axum::http::Method::from_bytes(route.method.as_bytes())
+            http::Method::from_bytes(route.method.as_bytes())
                 .context("invalid invocation route method")?;
-            let path: axum::http::uri::PathAndQuery = route
+            let path: http::uri::PathAndQuery = route
                 .path
                 .parse()
                 .context("invalid invocation route path")?;

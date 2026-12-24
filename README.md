@@ -2,8 +2,9 @@
 
 A standalone Rust adapter that exposes fixed, configured NoctiForge artifacts over
 ordinary HTTP. It forwards invocations to **one private scheduler** via the upstream
-`noctiforge-protocol` Git dependency, pinned in `Cargo.lock`. It does not execute
-functions, fetch artifacts, or let callers select a scheduler or digest.
+`noctiforge-protocol` Git dependency, pinned in `Cargo.lock`. The HTTP listener
+uses Hyper directly (HTTP/1.1), not an Axum router. It does not execute functions,
+fetch artifacts, or let callers select a scheduler or digest.
 
 ## Build and run
 

@@ -5,7 +5,11 @@ edition = "2024"
 
 [dependencies]
 anyhow = "1"
-axum = "0.8"
+bytes = "1"
+http = "1"
+http-body-util = "0.1"
+hyper = { version = "1", features = ["http1", "server"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
 clap = { version = "4", features = ["derive"] }
 noctiforge-protocol = { git = "https://github.com/ow1lab/NoctiForge.git" }
 serde = { version = "1", features = ["derive"] }

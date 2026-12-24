@@ -1,16 +1,17 @@
 mod config;
 
-use std::{collections::HashMap, path::PathBuf, sync::Arc};
+use std::{collections::HashMap, convert::Infallible, path::PathBuf, sync::Arc};
 
 use anyhow::Context as _;
-use axum::{
-    Router,
-    body::{Body, to_bytes},
-    extract::{Request, State},
-    http::{StatusCode, header},
-    response::{IntoResponse, Response},
-};
+use bytes::Bytes;
 use clap::Parser;
+use http::{StatusCode, header};
+use http_body_util::{BodyExt, Full, Limited};
+use hyper::{body::Incoming, server::conn::http1, service::service_fn};
+use hyper_util::rt::TokioIo;
+
+type Request = http::Request<Incoming>;
+type Response = http::Response<Full<Bytes>>;
 use noctiforge_protocol::{
     invocation::{self, invoke_response::Result as InvocationResult},
     scheduler::{self, scheduler_service_client::SchedulerServiceClient},
@@ -41,15 +42,31 @@ async fn main() -> anyhow::Result<()> {
         .await
         .context("binding HTTP listener")?;
     eprintln!("listening on {}", listener.local_addr()?);
-    let app = Router::new()
-        .fallback(handle)
-        .with_state(Arc::new(App { config, scheduler }));
-    axum::serve(listener, app).await.context("serving HTTP")
+    let app = Arc::new(App { config, scheduler });
+    loop {
+        let (stream, peer) = listener
+            .accept()
+            .await
+            .context("accepting HTTP connection")?;
+        let app = Arc::clone(&app);
+        tokio::spawn(async move {
+            let service = service_fn(move |request| {
+                let app = Arc::clone(&app);
+                async move { Ok::<_, Infallible>(handle(&app, request).await) }
+            });
+            if let Err(cause) = http1::Builder::new()
+                .serve_connection(TokioIo::new(stream), service)
+                .await
+            {
+                eprintln!("HTTP connection {peer}: {cause}");
+            }
+        });
+    }
 }
 
-async fn handle(State(app): State<Arc<App>>, request: Request) -> Response {
+async fn handle(app: &App, request: Request) -> Response {
     let id = Uuid::new_v4().to_string();
-    let mut response = invoke(&app, request, &id).await;
+    let mut response = invoke(app, request, &id).await;
     response.headers_mut().insert(
         "x-invocation-id",
         id.parse().expect("UUID is a valid header"),
@@ -82,8 +99,11 @@ async fn invoke(app: &App, request: Request, id: &str) -> Response {
             request.uri().query().unwrap_or("").to_owned(),
         ),
     ]);
-    let body = match to_bytes(request.into_body(), 1024 * 1024).await {
-        Ok(body) => body,
+    let body = match Limited::new(request.into_body(), 1024 * 1024)
+        .collect()
+        .await
+    {
+        Ok(body) => body.to_bytes(),
         Err(_) => return error(StatusCode::PAYLOAD_TOO_LARGE, "payload_too_large"),
     };
     let invocation = scheduler::InvokeRequest {
@@ -97,12 +117,10 @@ async fn invoke(app: &App, request: Request, id: &str) -> Response {
         }),
     };
     match app.scheduler.clone().invoke(invocation).await {
-        Ok(response) => match response.into_inner().result {
-            Some(InvocationResult::Output(output)) => (
-                [(header::CONTENT_TYPE, "application/octet-stream")],
-                Body::from(output),
-            )
-                .into_response(),
+        Ok(reply) => match reply.into_inner().result {
+            Some(InvocationResult::Output(output)) => {
+                response(StatusCode::OK, "application/octet-stream", output)
+            }
             problem => {
                 eprintln!("invocation {id}: unexpected scheduler result: {problem:?}");
                 error(StatusCode::INTERNAL_SERVER_ERROR, "internal_error")
@@ -116,10 +134,19 @@ async fn invoke(app: &App, request: Request, id: &str) -> Response {
 }
 
 fn error(status: StatusCode, code: &str) -> Response {
-    (
+    response(
         status,
-        [(header::CONTENT_TYPE, "application/json")],
+        "application/json",
         format!(r#"{{"error":"{code}"}}"#),
     )
-        .into_response()
+}
+
+fn response(status: StatusCode, content_type: &'static str, body: impl Into<Bytes>) -> Response {
+    let mut response = Response::new(Full::new(body.into()));
+    *response.status_mut() = status;
+    response.headers_mut().insert(
+        header::CONTENT_TYPE,
+        http::HeaderValue::from_static(content_type),
+    );
+    response
 }
