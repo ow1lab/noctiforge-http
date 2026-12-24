@@ -1,0 +1,145 @@
+use std::{
+    io::Read,
+    process::{Child, Command, Stdio},
+    time::{Duration, Instant},
+};
+
+const DIGEST: &str = "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+
+struct Process(Child);
+impl Drop for Process {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+fn assert_rejected(args: &[&std::ffi::OsStr]) {
+    let mut process = Process(
+        Command::new(env!("CARGO_BIN_EXE_noctiforge-http"))
+            .args(args)
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap(),
+    );
+    let start = Instant::now();
+    let status = loop {
+        if let Some(status) = process.0.try_wait().unwrap() {
+            break status;
+        }
+        assert!(
+            start.elapsed() < Duration::from_secs(5),
+            "invalid startup configuration did not terminate"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    };
+    assert!(!status.success());
+    let mut stderr = String::new();
+    process
+        .0
+        .stderr
+        .take()
+        .unwrap()
+        .read_to_string(&mut stderr)
+        .unwrap();
+    assert!(
+        !stderr.contains("listening on"),
+        "invalid configuration opened a listener: {stderr}"
+    );
+    assert!(
+        !stderr.is_empty(),
+        "startup failure should explain its cause"
+    );
+}
+
+#[test]
+fn startup_requires_an_explicit_readable_valid_configuration() {
+    assert_rejected(&[]);
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("config.toml");
+    let args = [std::ffi::OsStr::new("--config"), path.as_os_str()];
+    assert_rejected(&args); // Missing file.
+    std::fs::create_dir(&path).unwrap();
+    assert_rejected(&args); // A directory cannot be read as configuration.
+    std::fs::remove_dir(&path).unwrap();
+    let valid = format!(
+        r#"
+listen = "127.0.0.1:0"
+scheduler_endpoint = "http://127.0.0.1:50051"
+[[routes]]
+method = "POST"
+path = "/invoke"
+artifact = "{DIGEST}"
+"#
+    );
+    let cases = [
+        "not TOML".to_owned(),
+        valid.replace(DIGEST, "sha256:bad"),
+        valid.replace(DIGEST, &format!("sha256:{}", "g".repeat(64))),
+        valid.replace("sha256:", "sha512:"),
+        valid.replace("http://127.0.0.1:50051", "not an endpoint"),
+        valid.replace("http://127.0.0.1:50051", "ftp://127.0.0.1:50051"),
+        valid.replace("127.0.0.1:0", "invalid address"),
+        valid.replace("method = \"POST\"", "method = \"BAD METHOD\""),
+        valid.replace("/invoke", "relative"),
+        valid.replace("/invoke", "/invoke?query"),
+        valid.replace("/invoke", "/invoke#fragment"),
+        valid.replace("/invoke", "/invoke/{capture}"),
+        valid.replace("/invoke", "/invoke/%ZZ"),
+        valid.replace("artifact =", "unknown_key ="),
+        format!(
+            "{valid}\n[[routes]]\nmethod = \"POST\"\npath = \"/invoke\"\nartifact = \"{DIGEST}\"\n"
+        ),
+    ];
+    for (index, invalid) in cases.iter().enumerate() {
+        eprintln!("startup rejection case {index}");
+        std::fs::write(&path, invalid).unwrap();
+        assert_rejected(&args);
+    }
+}
+
+#[test]
+fn omitted_listener_defaults_to_loopback() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("config.toml");
+    std::fs::write(
+        &path,
+        format!(
+            r#"
+scheduler_endpoint = "http://127.0.0.1:50051"
+[[routes]]
+method = "POST"
+path = "/invoke"
+artifact = "{DIGEST}"
+"#
+        ),
+    )
+    .unwrap();
+    let mut process = Process(
+        Command::new(env!("CARGO_BIN_EXE_noctiforge-http"))
+            .arg("--config")
+            .arg(path)
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap(),
+    );
+    // Read readiness on another thread so a broken startup cannot hang this test.
+    let stderr = process.0.stderr.take().unwrap();
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        use std::io::BufRead;
+        let line = std::io::BufReader::new(stderr)
+            .lines()
+            .next()
+            .unwrap()
+            .unwrap();
+        let _ = tx.send(line);
+    });
+    assert_eq!(
+        rx.recv_timeout(Duration::from_secs(5)).unwrap(),
+        "listening on 127.0.0.1:8080"
+    );
+    assert!(process.0.try_wait().unwrap().is_none());
+}

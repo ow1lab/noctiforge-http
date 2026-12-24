@@ -1,0 +1,11 @@
+# Keep this scheduler endpoint on a private network.
+scheduler_endpoint = "http://127.0.0.1:50051"
+
+# Optional; defaults to 127.0.0.1:8080. Public binding is intentionally unauthenticated.
+listen = "127.0.0.1:8080"
+
+[[routes]]
+method = "POST"
+path = "/invoke"
+# Replace with the SHA-256 manifest digest of an artifact available to your cluster.
+artifact = "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
