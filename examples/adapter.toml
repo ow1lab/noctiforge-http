@@ -1,6 +1,9 @@
 # Keep this scheduler endpoint on a private network.
 scheduler_endpoint = "http://127.0.0.1:50051"
 
+# Valid changes to scheduler, routes, and limits reload atomically without restart.
+# Deploy complete replacements by renaming a file over the --config path.
+# listen is startup-only; changing it requires a restart.
 # Optional; defaults to 127.0.0.1:8080. Public binding is intentionally unauthenticated.
 listen = "127.0.0.1:8080"
 
