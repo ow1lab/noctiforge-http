@@ -13,7 +13,7 @@ method = "GET"
 artifact = "sha256:<digest>"
 ```
 
-The listener defaults to loopback. The default maximum request body is 1 MiB and the default request timeout is 30 seconds; both are configurable. The scheduler endpoint is not exposed as part of the public HTTP listener.
+The listener defaults to loopback. The default maximum request body is 1 MiB and the default request timeout is 30 seconds. Configure them with the positive-integer top-level TOML settings `max_body_bytes` (default `1048576`) and `request_timeout_ms` (default `30000`). The body limit is inclusive and enforced on streamed payload bytes, independent of transfer framing. The timeout begins when the parsed HTTP request reaches the handler and covers routing, body reading, and scheduler invocation with one shared budget; it excludes connection setup, header parsing, and response transmission. Timing out drops the pending invocation future but does not guarantee worker-side cancellation. The scheduler endpoint is not exposed as part of the public HTTP listener.
 
 Provide a Nix flake with a buildable default package and runnable app for the adapter CLI, so another flake can consume the package as an input or operators can run it directly. Lock Nix inputs and ensure the package builds with the Cargo-locked upstream protocol dependency. Document both flake consumption and invocation with `--config`; do not bake deployment configuration into the package.
 

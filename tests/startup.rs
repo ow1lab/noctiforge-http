@@ -105,6 +105,43 @@ artifact = "{DIGEST}"
 }
 
 #[test]
+fn startup_rejects_invalid_body_and_timeout_limits_before_listening() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("config.toml");
+    let args = [std::ffi::OsStr::new("--config"), path.as_os_str()];
+    for key in ["max_body_bytes", "request_timeout_ms"] {
+        for value in [
+            "0",
+            "-1",
+            "1.5",
+            "\"1000\"",
+            "true",
+            "[]",
+            "{}",
+            "18446744073709551616",
+        ] {
+            eprintln!("invalid limit: {key} = {value}");
+            std::fs::write(
+                &path,
+                format!(
+                    r#"
+listen = "127.0.0.1:0"
+scheduler_endpoint = "http://127.0.0.1:50051"
+{key} = {value}
+[[routes]]
+method = "POST"
+path = "/invoke"
+artifact = "{DIGEST}"
+"#
+                ),
+            )
+            .unwrap();
+            assert_rejected(&args);
+        }
+    }
+}
+
+#[test]
 fn startup_rejects_malformed_and_ambiguous_invocation_routes_in_either_order() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("config.toml");

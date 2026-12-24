@@ -4,6 +4,10 @@ scheduler_endpoint = "http://127.0.0.1:50051"
 # Optional; defaults to 127.0.0.1:8080. Public binding is intentionally unauthenticated.
 listen = "127.0.0.1:8080"
 
+# Optional positive integers. Defaults: 1 MiB body, 30 seconds for body + invocation.
+max_body_bytes = 1048576
+request_timeout_ms = 30000
+
 [[routes]]
 method = "POST"
 path = "/invoke"

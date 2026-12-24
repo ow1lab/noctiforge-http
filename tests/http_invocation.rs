@@ -28,6 +28,7 @@ type InvocationCase<'a> = (&'a str, &'a str, &'a str, &'a [(&'a str, &'a str)]);
 struct FakeScheduler {
     invocations: mpsc::UnboundedSender<Request<scheduler::InvokeRequest>>,
     reply: Result<InvokeResponse, Status>,
+    delay: Duration,
 }
 
 #[tonic::async_trait]
@@ -55,6 +56,7 @@ impl SchedulerService for FakeScheduler {
         request: Request<scheduler::InvokeRequest>,
     ) -> Result<Response<InvokeResponse>, Status> {
         self.invocations.send(request).unwrap();
+        tokio::time::sleep(self.delay).await;
         self.reply.clone().map(Response::new)
     }
 }
@@ -75,7 +77,11 @@ impl Drop for Adapter {
 
 impl Adapter {
     async fn start(scheduler: &str) -> Self {
-        Self::with_routes(
+        Self::with_options(scheduler, "").await
+    }
+
+    async fn with_options(scheduler: &str, options: &str) -> Self {
+        Self::with_routes_and_options(
             scheduler,
             &format!(
                 r#"
@@ -85,11 +91,16 @@ path = "/invoke"
 artifact = "{DIGEST}"
 "#
             ),
+            options,
         )
         .await
     }
 
     async fn with_routes(scheduler: &str, routes: &str) -> Self {
+        Self::with_routes_and_options(scheduler, routes, "").await
+    }
+
+    async fn with_routes_and_options(scheduler: &str, routes: &str, options: &str) -> Self {
         let config = tempfile::tempdir().unwrap();
         let path = config.path().join("adapter.toml");
         std::fs::write(
@@ -98,6 +109,7 @@ artifact = "{DIGEST}"
                 r#"
 listen = "127.0.0.1:0"
 scheduler_endpoint = "{scheduler}"
+{options}
 {routes}
 "#
             ),
@@ -168,13 +180,24 @@ struct TestScheduler {
 
 impl TestScheduler {
     async fn start() -> Self {
-        Self::with_reply(Ok(InvokeResponse {
-            result: Some(InvocationResult::Output(OUTPUT.to_vec())),
-        }))
+        Self::with_delay(Duration::ZERO).await
+    }
+
+    async fn with_delay(delay: Duration) -> Self {
+        Self::with_reply_and_delay(
+            Ok(InvokeResponse {
+                result: Some(InvocationResult::Output(OUTPUT.to_vec())),
+            }),
+            delay,
+        )
         .await
     }
 
     async fn with_reply(reply: Result<InvokeResponse, Status>) -> Self {
+        Self::with_reply_and_delay(reply, Duration::ZERO).await
+    }
+
+    async fn with_reply_and_delay(reply: Result<InvokeResponse, Status>, delay: Duration) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let endpoint = format!("http://{}", listener.local_addr().unwrap());
         let (tx, invocations) = mpsc::unbounded_channel();
@@ -183,6 +206,7 @@ impl TestScheduler {
                 .add_service(SchedulerServiceServer::new(FakeScheduler {
                     invocations: tx,
                     reply,
+                    delay,
                 }))
                 .serve_with_incoming(TcpListenerStream::new(listener)),
         );
@@ -223,6 +247,294 @@ async fn assert_json_error(response: reqwest::Response, code: &str) -> String {
         format!(r#"{{"error":"{code}"}}"#)
     );
     id
+}
+
+#[tokio::test]
+async fn body_limits_preserve_allowed_bytes_and_reject_bodies_one_byte_over_the_limit() {
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(5))
+        .build()
+        .unwrap();
+    for (options, limit) in [
+        ("max_body_bytes = 2097152", 2 * 1024 * 1024),
+        ("max_body_bytes = 4", 4),
+        ("", 1024 * 1024),
+    ] {
+        let mut scheduler = TestScheduler::start().await;
+        let mut adapter = Adapter::with_options(&scheduler.endpoint, options).await;
+        let payload = [0, 255, 128, 1].repeat(limit / 4);
+        let response = client
+            .post(format!("{}/invoke", adapter.url))
+            .body(payload.clone())
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 200, "{options}");
+        assert_eq!(
+            response.headers()["content-type"],
+            "application/octet-stream"
+        );
+        let id = response.headers()["x-invocation-id"]
+            .to_str()
+            .unwrap()
+            .to_owned();
+        uuid::Uuid::parse_str(&id).unwrap();
+        assert_eq!(response.bytes().await.unwrap().as_ref(), OUTPUT);
+        let invocation = scheduler.receive().await.invocation.unwrap();
+        assert_eq!(
+            invocation.payload, payload,
+            "allowed body must reach scheduler unchanged"
+        );
+        assert_eq!(invocation.context.unwrap().invocation_id, id);
+
+        let response = client
+            .post(format!("{}/invoke", adapter.url))
+            .header("X-Invocation-Id", "caller-controlled")
+            .body(vec![255; limit + 1])
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 413, "{options}");
+        let failure_id = assert_json_error(response, "payload_too_large").await;
+        assert_ne!(failure_id, id);
+        let log = adapter.failure_log(&failure_id).await;
+        assert!(log.contains("payload_too_large"));
+        assert!(
+            log.contains("LengthLimitError"),
+            "missing body-limit diagnostic: {log}"
+        );
+        assert!(!log.contains("caller-controlled"));
+        assert!(matches!(
+            scheduler.invocations.try_recv(),
+            Err(mpsc::error::TryRecvError::Empty)
+        ));
+    }
+}
+
+#[tokio::test]
+async fn configured_timeouts_bound_invocations_and_permit_longer_successful_calls() {
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(5))
+        .build()
+        .unwrap();
+    for (timeout_ms, status) in [(250, 504), (2000, 200)] {
+        let mut scheduler = TestScheduler::with_delay(Duration::from_secs(1)).await;
+        let mut adapter = Adapter::with_options(
+            &scheduler.endpoint,
+            &format!("request_timeout_ms = {timeout_ms}"),
+        )
+        .await;
+        let started = std::time::Instant::now();
+        let response = client
+            .post(format!("{}/invoke", adapter.url))
+            .header("X-Invocation-Id", "caller-controlled")
+            .body(b"\x00request\xff".to_vec())
+            .send()
+            .await
+            .unwrap();
+        let elapsed = started.elapsed();
+        assert_eq!(response.status(), status, "timeout {timeout_ms} ms");
+        let id = if status == 504 {
+            assert!(
+                elapsed < Duration::from_millis(900),
+                "did not cut off the slow invocation: {elapsed:?}"
+            );
+            let id = assert_json_error(response, "gateway_timeout").await;
+            let log = adapter.failure_log(&id).await;
+            assert!(log.contains("gateway_timeout"));
+            assert!(
+                log.contains("Elapsed"),
+                "missing local timeout cause: {log}"
+            );
+            assert!(!log.contains("caller-controlled"));
+            id
+        } else {
+            assert_eq!(
+                response.headers()["content-type"],
+                "application/octet-stream"
+            );
+            let id = response.headers()["x-invocation-id"]
+                .to_str()
+                .unwrap()
+                .to_owned();
+            uuid::Uuid::parse_str(&id).unwrap();
+            assert_eq!(response.bytes().await.unwrap().as_ref(), OUTPUT);
+            id
+        };
+        let invocation = scheduler.receive().await.invocation.unwrap();
+        assert_eq!(invocation.payload, b"\x00request\xff");
+        assert_eq!(invocation.context.unwrap().invocation_id, id);
+    }
+}
+
+#[tokio::test]
+async fn streamed_bodies_enforce_size_and_the_shared_body_and_scheduler_deadline() {
+    let incomplete_body = b"POST /invoke HTTP/1.1\r\nHost: localhost\r\nContent-Length: 4\r\nConnection: close\r\nX-Invocation-Id: caller-controlled\r\n\r\n\x00\xff";
+    let chunked_body = b"POST /invoke HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\nConnection: close\r\nX-Invocation-Id: caller-controlled\r\n\r\n3\r\nabc\r\n2\r\nde\r\n0\r\n\r\n";
+    for (initial, finish_body, status, code, dispatched) in [
+        (
+            chunked_body.as_slice(),
+            false,
+            413,
+            "payload_too_large",
+            false,
+        ),
+        (
+            incomplete_body.as_slice(),
+            false,
+            504,
+            "gateway_timeout",
+            false,
+        ),
+        (
+            incomplete_body.as_slice(),
+            true,
+            504,
+            "gateway_timeout",
+            true,
+        ),
+    ] {
+        let mut scheduler = TestScheduler::with_delay(Duration::from_millis(400)).await;
+        let mut adapter = Adapter::with_options(
+            &scheduler.endpoint,
+            "max_body_bytes = 4\nrequest_timeout_ms = 600",
+        )
+        .await;
+        let address = adapter.url.strip_prefix("http://").unwrap().to_owned();
+        let started = std::time::Instant::now();
+        let raw_response = tokio::task::spawn_blocking(move || {
+            let mut stream = std::net::TcpStream::connect(address).unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            stream
+                .set_write_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            stream.write_all(initial).unwrap();
+            if finish_body {
+                // Each stage fits 600 ms, but upload + scheduler must share that budget.
+                std::thread::sleep(Duration::from_millis(400));
+                stream.write_all(b"\x80\x01").unwrap();
+            }
+            let mut response = String::new();
+            stream.read_to_string(&mut response).unwrap();
+            response
+        })
+        .await
+        .unwrap();
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "request was not bounded"
+        );
+        let (headers, body) = raw_response.split_once("\r\n\r\n").expect("HTTP response");
+        assert!(
+            headers.starts_with(&format!("HTTP/1.1 {status} ")),
+            "{raw_response}"
+        );
+        assert!(
+            headers
+                .to_ascii_lowercase()
+                .contains("content-type: application/json")
+        );
+        let id = headers
+            .lines()
+            .filter_map(|line| line.split_once(':'))
+            .find(|(name, _)| name.eq_ignore_ascii_case("x-invocation-id"))
+            .expect("invocation ID on streamed-body error")
+            .1
+            .trim();
+        uuid::Uuid::parse_str(id).unwrap();
+        assert_eq!(body, format!(r#"{{"error":"{code}"}}"#));
+        let log = adapter.failure_log(id).await;
+        assert!(log.contains(code));
+        assert!(
+            log.contains(if status == 413 {
+                "LengthLimitError"
+            } else {
+                "Elapsed"
+            }),
+            "missing internal cause: {log}"
+        );
+        assert!(!log.contains("caller-controlled"));
+        if dispatched {
+            let invocation = scheduler.receive().await.invocation.unwrap();
+            assert_eq!(invocation.payload, b"\x00\xff\x80\x01");
+            assert_eq!(invocation.context.unwrap().invocation_id, id);
+        }
+        assert!(matches!(
+            scheduler.invocations.try_recv(),
+            Err(mpsc::error::TryRecvError::Empty)
+        ));
+    }
+}
+
+#[tokio::test]
+async fn default_timeout_is_thirty_seconds_and_raised_timeout_allows_longer_invocations() {
+    // Real wall-clock coverage of the documented default, without a test-only clock seam.
+    let mut scheduler = TestScheduler::with_delay(Duration::from_secs(32)).await;
+    let mut default_adapter = Adapter::start(&scheduler.endpoint).await;
+    let raised_adapter =
+        Adapter::with_options(&scheduler.endpoint, "request_timeout_ms = 45000").await;
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(40))
+        .build()
+        .unwrap();
+    let payload = b"\x00long invocation\xff";
+    let default_call = async {
+        let started = std::time::Instant::now();
+        let response = client
+            .post(format!("{}/invoke?case=default", default_adapter.url))
+            .body(payload.to_vec())
+            .send()
+            .await
+            .unwrap();
+        (response, started.elapsed())
+    };
+    let raised_call = async {
+        let started = std::time::Instant::now();
+        let response = client
+            .post(format!("{}/invoke?case=raised", raised_adapter.url))
+            .body(payload.to_vec())
+            .send()
+            .await
+            .unwrap();
+        (response, started.elapsed())
+    };
+    let ((default_response, default_elapsed), (raised_response, raised_elapsed)) =
+        tokio::join!(default_call, raised_call);
+    assert_eq!(default_response.status(), 504);
+    assert!(
+        default_elapsed >= Duration::from_secs(29) && default_elapsed < Duration::from_secs(35),
+        "default timeout should be about 30 seconds, got {default_elapsed:?}"
+    );
+    let default_id = assert_json_error(default_response, "gateway_timeout").await;
+    let log = default_adapter.failure_log(&default_id).await;
+    assert!(log.contains("gateway_timeout") && log.contains("Elapsed"));
+
+    assert_eq!(raised_response.status(), 200);
+    assert!(raised_elapsed >= Duration::from_secs(31));
+    assert_eq!(
+        raised_response.headers()["content-type"],
+        "application/octet-stream"
+    );
+    let raised_id = raised_response.headers()["x-invocation-id"]
+        .to_str()
+        .unwrap()
+        .to_owned();
+    uuid::Uuid::parse_str(&raised_id).unwrap();
+    assert_ne!(default_id, raised_id);
+    assert_eq!(raised_response.bytes().await.unwrap().as_ref(), OUTPUT);
+    let expected_ids =
+        std::collections::HashMap::from([("case=default", default_id), ("case=raised", raised_id)]);
+    let mut seen = std::collections::HashSet::new();
+    for _ in 0..2 {
+        let invocation = scheduler.receive().await.invocation.unwrap();
+        assert_eq!(invocation.payload, payload);
+        let context = invocation.context.unwrap();
+        let query = context.values["http.query"].as_str();
+        assert_eq!(context.invocation_id, expected_ids[query]);
+        assert!(seen.insert(query.to_owned()));
+    }
 }
 
 #[tokio::test]

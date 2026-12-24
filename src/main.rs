@@ -67,7 +67,11 @@ async fn main() -> anyhow::Result<()> {
 
 async fn handle(app: &App, request: Request) -> Response {
     let id = Uuid::new_v4().to_string();
-    let mut response = invoke(app, request, &id).await;
+    let mut response =
+        match tokio::time::timeout(app.config.request_timeout, invoke(app, request, &id)).await {
+            Ok(response) => response,
+            Err(cause) => error(&id, StatusCode::GATEWAY_TIMEOUT, "gateway_timeout", cause),
+        };
     response.headers_mut().insert(
         "x-invocation-id",
         id.parse().expect("UUID is a valid header"),
@@ -112,7 +116,7 @@ async fn invoke(app: &App, request: Request, id: &str) -> Response {
             .into_iter()
             .map(|(name, value)| (format!("http.path.{name}"), value)),
     );
-    let body = match Limited::new(request.into_body(), 1024 * 1024)
+    let body = match Limited::new(request.into_body(), app.config.max_body_bytes)
         .collect()
         .await
     {
