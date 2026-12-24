@@ -32,6 +32,7 @@ pub struct SelectedInvocation<'a> {
     pub captures: HashMap<String, String>,
 }
 
+#[derive(Debug)]
 pub enum RouteError {
     BadRequest,
     NotFound,

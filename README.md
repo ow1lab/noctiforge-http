@@ -93,15 +93,53 @@ Nonoverlapping patterns may share capture positions.
   `Content-Type: application/octet-stream`, and `X-Invocation-Id`. Adapter errors
   also carry that header and a minimal JSON error; internal diagnostics are logged.
 
+### Errors and correlation
+
+Public errors use `Content-Type: application/json` and contain only a stable code,
+for example `{"error":"service_unavailable"}`. The generated `X-Invocation-Id`
+header is present on both successes and errors; it is never duplicated in the
+error body. As required by HTTP, HEAD responses carry headers but no body.
+
+| Cause | HTTP status | Public error code |
+| --- | --- | --- |
+| Malformed path encoding, invalid capture UTF-8, or malformed request body | 400 | `bad_request` |
+| No matching invocation route path | 404 | `not_found` |
+| No configured method for a matching path | 405 | `method_not_allowed` |
+| Body exceeds the current 1 MiB limit | 413 | `payload_too_large` |
+| Scheduler/worker gRPC `ResourceExhausted` | 429 | `resource_exhausted` |
+| Unreachable scheduler or gRPC `Unavailable` | 503 | `service_unavailable` |
+| Upstream gRPC `DeadlineExceeded` | 504 | `gateway_timeout` |
+| Function `Problem`, missing result, or any other gRPC failure | 500 | `internal_error` |
+
+A backend `NotFound` or `InvalidArgument` is an internal invocation failure, not a
+public routing/client error. Private gRPC messages/details, function problem
+fields, and stack traces never appear in public error bodies.
+
+Detailed failure causes go to **stderr**, correlated with the generated ID:
+
+```text
+invocation <generated UUID>: status=429 error=resource_exhausted cause=Status { ... }
+```
+
+Keep these logs private: function problem details and upstream diagnostics may be
+sensitive. Diagnostic values are debug-escaped so embedded newlines stay on the
+same log line. The adapter does not log request headers, cookies, or payloads.
+Caller identity headers are not trusted, and a caller-supplied invocation ID is
+ignored.
+Routing failure logs include the request method and raw path, but not the query.
+All application errors use the same response/logging helper, including routing
+and body failures, so future limits can retain this contract.
+
 **Security:** Anyone who can reach the HTTP listener can invoke configured routes.
 Authentication, TLS termination, rate limiting, and CORS are not built in. Use a
 reverse proxy where those protections are needed. Never expose the scheduler's
 unauthenticated gRPC listener publicly. See the [public-boundary ADR](docs/adr/0001-public-http-boundary.md).
 
-This implements literal and parameterized invocation routing from the
-[adapter design](docs/http-adapter.md). Complete failure-status mapping,
-configurable body/timeout limits, hot reload, and reproducible Nix packaging are
-separate follow-up tickets.
+This implements literal and parameterized invocation routing and safe,
+correlated errors from the [adapter design](docs/http-adapter.md). Configurable
+body/timeout limits, hot reload, and reproducible Nix packaging are separate
+follow-up tickets. An upstream deadline can already produce 504; the adapter does
+not yet impose its own configurable invocation timeout.
 Configuration is currently read only at startup; restart after edits.
 
 ## Tests
@@ -113,5 +151,7 @@ cargo test --locked
 
 Integration tests launch the compiled CLI with temporary TOML, make real HTTP
 requests, and capture invocations using a local fake scheduler implementing the
-real upstream protocol. No running NoctiForge cluster is needed for tests. The
-default-listener test requires local port 8080 to be available.
+real upstream protocol. Failure cases also capture stderr to verify private
+causes are correlated with the public response ID, never leaked in public JSON.
+No running NoctiForge cluster is needed for tests. The default-listener test
+requires local port 8080 to be available.

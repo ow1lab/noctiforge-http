@@ -79,12 +79,23 @@ async fn invoke(app: &App, request: Request, id: &str) -> Response {
     let path = request.uri().path();
     let selected = match app.config.routes.select(request.method(), path) {
         Ok(selected) => selected,
-        Err(routing::RouteError::BadRequest) => {
-            return error(StatusCode::BAD_REQUEST, "bad_request");
-        }
-        Err(routing::RouteError::NotFound) => return error(StatusCode::NOT_FOUND, "not_found"),
-        Err(routing::RouteError::MethodNotAllowed) => {
-            return error(StatusCode::METHOD_NOT_ALLOWED, "method_not_allowed");
+        Err(cause) => {
+            let (status, code) = match cause {
+                routing::RouteError::BadRequest => (StatusCode::BAD_REQUEST, "bad_request"),
+                routing::RouteError::NotFound => (StatusCode::NOT_FOUND, "not_found"),
+                routing::RouteError::MethodNotAllowed => {
+                    (StatusCode::METHOD_NOT_ALLOWED, "method_not_allowed")
+                }
+            };
+            return error(
+                id,
+                status,
+                code,
+                format!(
+                    "route selection failed for {} {path:?}: {cause:?}",
+                    request.method()
+                ),
+            );
         }
     };
     let mut values = HashMap::from([
@@ -106,7 +117,14 @@ async fn invoke(app: &App, request: Request, id: &str) -> Response {
         .await
     {
         Ok(body) => body.to_bytes(),
-        Err(_) => return error(StatusCode::PAYLOAD_TOO_LARGE, "payload_too_large"),
+        Err(cause) => {
+            let (status, code) = if cause.is::<http_body_util::LengthLimitError>() {
+                (StatusCode::PAYLOAD_TOO_LARGE, "payload_too_large")
+            } else {
+                (StatusCode::BAD_REQUEST, "bad_request")
+            };
+            return error(id, status, code, cause);
+        }
     };
     let invocation = scheduler::InvokeRequest {
         digest: selected.artifact.to_owned(),
@@ -123,19 +141,47 @@ async fn invoke(app: &App, request: Request, id: &str) -> Response {
             Some(InvocationResult::Output(output)) => {
                 response(StatusCode::OK, "application/octet-stream", output)
             }
-            problem => {
-                eprintln!("invocation {id}: unexpected scheduler result: {problem:?}");
-                error(StatusCode::INTERNAL_SERVER_ERROR, "internal_error")
-            }
+            Some(InvocationResult::Problem(problem)) => error(
+                id,
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "internal_error",
+                problem,
+            ),
+            None => error(
+                id,
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "internal_error",
+                "scheduler response missing result",
+            ),
         },
         Err(cause) => {
-            eprintln!("invocation {id}: {cause}");
-            error(StatusCode::SERVICE_UNAVAILABLE, "service_unavailable")
+            let (status, code) = match cause.code() {
+                tonic::Code::Unavailable => {
+                    (StatusCode::SERVICE_UNAVAILABLE, "service_unavailable")
+                }
+                tonic::Code::ResourceExhausted => {
+                    (StatusCode::TOO_MANY_REQUESTS, "resource_exhausted")
+                }
+                tonic::Code::DeadlineExceeded => (StatusCode::GATEWAY_TIMEOUT, "gateway_timeout"),
+                _ => (StatusCode::INTERNAL_SERVER_ERROR, "internal_error"),
+            };
+            error(id, status, code, cause)
         }
     }
 }
 
-fn error(status: StatusCode, code: &str) -> Response {
+// All application failures go through this helper: diagnostics stay in logs,
+// public JSON contains only the stable code, and handle() attaches the same ID.
+fn error(
+    id: &str,
+    status: StatusCode,
+    code: &'static str,
+    cause: impl std::fmt::Debug,
+) -> Response {
+    eprintln!(
+        "invocation {id}: status={} error={code} cause={cause:?}",
+        status.as_u16()
+    );
     response(
         status,
         "application/json",
