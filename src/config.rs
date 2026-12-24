@@ -43,7 +43,8 @@ impl Config {
             .context("invalid scheduler endpoint")?;
         ensure!(
             uri.scheme_str() == Some("http")
-                && uri.authority().is_some()
+                && uri.host().is_some_and(|host| !host.is_empty())
+                && uri.port_u16().is_some()
                 && !uri
                     .authority()
                     .is_some_and(|authority| authority.as_str().contains('@'))
