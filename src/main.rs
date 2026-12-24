@@ -1,4 +1,5 @@
 mod config;
+mod live_config;
 mod routing;
 
 use std::{collections::HashMap, convert::Infallible, path::PathBuf, sync::Arc};
@@ -13,11 +14,11 @@ use hyper_util::rt::TokioIo;
 
 type Request = http::Request<Incoming>;
 type Response = http::Response<Full<Bytes>>;
+use live_config::{LiveConfig, Snapshot};
 use noctiforge_protocol::{
     invocation::{self, invoke_response::Result as InvocationResult},
-    scheduler::{self, scheduler_service_client::SchedulerServiceClient},
+    scheduler,
 };
-use tonic::transport::Channel;
 use uuid::Uuid;
 
 #[derive(Parser)]
@@ -28,32 +29,25 @@ struct Args {
     config: PathBuf,
 }
 
-struct App {
-    config: config::Config,
-    scheduler: SchedulerServiceClient<Channel>,
-}
-
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     let args = Args::parse();
-    let config = config::Config::load(&args.config)?;
-    let endpoint = tonic::transport::Endpoint::from_shared(config.scheduler_endpoint.clone())?;
-    let scheduler = SchedulerServiceClient::new(endpoint.connect_lazy());
-    let listener = tokio::net::TcpListener::bind(config.listen)
+    let active = LiveConfig::start(args.config).await?;
+    let listener = tokio::net::TcpListener::bind(active.snapshot().config.listen)
         .await
         .context("binding HTTP listener")?;
     eprintln!("listening on {}", listener.local_addr()?);
-    let app = Arc::new(App { config, scheduler });
     loop {
         let (stream, peer) = listener
             .accept()
             .await
             .context("accepting HTTP connection")?;
-        let app = Arc::clone(&app);
+        let active = Arc::clone(&active);
         tokio::spawn(async move {
             let service = service_fn(move |request| {
-                let app = Arc::clone(&app);
-                async move { Ok::<_, Infallible>(handle(&app, request).await) }
+                // Load per request, not per connection: keep-alive clients see reloads too.
+                let snapshot = active.snapshot();
+                async move { Ok::<_, Infallible>(handle(&snapshot, request).await) }
             });
             if let Err(cause) = http1::Builder::new()
                 .serve_connection(TokioIo::new(stream), service)
@@ -65,7 +59,7 @@ async fn main() -> anyhow::Result<()> {
     }
 }
 
-async fn handle(app: &App, request: Request) -> Response {
+async fn handle(app: &Snapshot, request: Request) -> Response {
     let id = Uuid::new_v4().to_string();
     let mut response =
         match tokio::time::timeout(app.config.request_timeout, invoke(app, request, &id)).await {
@@ -79,7 +73,7 @@ async fn handle(app: &App, request: Request) -> Response {
     response
 }
 
-async fn invoke(app: &App, request: Request, id: &str) -> Response {
+async fn invoke(app: &Snapshot, request: Request, id: &str) -> Response {
     let path = request.uri().path();
     let selected = match app.config.routes.select(request.method(), path) {
         Ok(selected) => selected,

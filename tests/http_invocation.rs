@@ -63,7 +63,7 @@ impl SchedulerService for FakeScheduler {
 
 struct Adapter {
     child: Child,
-    _config: TempDir,
+    directory: TempDir,
     url: String,
     logs: mpsc::UnboundedReceiver<String>,
 }
@@ -103,18 +103,7 @@ artifact = "{DIGEST}"
     async fn with_routes_and_options(scheduler: &str, routes: &str, options: &str) -> Self {
         let config = tempfile::tempdir().unwrap();
         let path = config.path().join("adapter.toml");
-        std::fs::write(
-            &path,
-            format!(
-                r#"
-listen = "127.0.0.1:0"
-scheduler_endpoint = "{scheduler}"
-{options}
-{routes}
-"#
-            ),
-        )
-        .unwrap();
+        std::fs::write(&path, configuration(scheduler, routes, options)).unwrap();
         let child = Command::new(env!("CARGO_BIN_EXE_noctiforge-http"))
             .arg("--config")
             .arg(path)
@@ -125,7 +114,7 @@ scheduler_endpoint = "{scheduler}"
         let (log_lines, logs) = mpsc::unbounded_channel();
         let mut adapter = Self {
             child,
-            _config: config,
+            directory: config,
             url: String::new(),
             logs,
         };
@@ -158,18 +147,40 @@ scheduler_endpoint = "{scheduler}"
         adapter
     }
 
+    fn config_path(&self) -> std::path::PathBuf {
+        self.directory.path().join("adapter.toml")
+    }
+
+    fn replace_text(&self, text: &str) {
+        let replacement = self.directory.path().join("replacement.toml");
+        std::fs::write(&replacement, text).unwrap();
+        std::fs::rename(replacement, self.config_path()).unwrap();
+    }
+
+    fn replace_configuration(&self, scheduler: &str, routes: &str, options: &str) {
+        self.replace_text(&configuration(scheduler, routes, options));
+    }
+
     async fn failure_log(&mut self, id: &str) -> String {
-        tokio::time::timeout(Duration::from_secs(2), async {
+        self.log_containing(id).await
+    }
+
+    async fn log_containing(&mut self, expected: &str) -> String {
+        tokio::time::timeout(Duration::from_secs(5), async {
             while let Some(line) = self.logs.recv().await {
-                if line.contains(id) {
+                if line.contains(expected) {
                     return line;
                 }
             }
-            panic!("adapter closed stderr before logging invocation {id}");
+            panic!("adapter closed stderr before logging {expected:?}");
         })
         .await
-        .expect("adapter did not log the correlated failure")
+        .unwrap_or_else(|_| panic!("adapter did not log {expected:?}"))
     }
+}
+
+fn configuration(scheduler: &str, routes: &str, options: &str) -> String {
+    format!("listen = \"127.0.0.1:0\"\nscheduler_endpoint = \"{scheduler}\"\n{options}\n{routes}\n")
 }
 
 struct TestScheduler {
@@ -262,6 +273,283 @@ async fn assert_binary_success(response: reqwest::Response, expected_body: &[u8]
     uuid::Uuid::parse_str(&id).unwrap();
     assert_eq!(response.bytes().await.unwrap().as_ref(), expected_body);
     id
+}
+
+#[tokio::test]
+async fn atomic_replacement_activates_new_routes_and_digest_without_restarting() {
+    let mut scheduler = TestScheduler::start().await;
+    let mut adapter = Adapter::start(&scheduler.endpoint).await;
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(5))
+        .build()
+        .unwrap();
+    let response = client
+        .post(format!("{}/invoke", adapter.url))
+        .send()
+        .await
+        .unwrap();
+    let original_id = assert_binary_success(response, OUTPUT).await;
+    assert_eq!(
+        scheduler
+            .receive()
+            .await
+            .invocation
+            .unwrap()
+            .context
+            .unwrap()
+            .invocation_id,
+        original_id
+    );
+
+    let digest = "1111111111111111111111111111111111111111111111111111111111111111";
+    adapter.replace_configuration(
+        &scheduler.endpoint,
+        &route("POST", "/new/{name}", digest),
+        "",
+    );
+    adapter.log_containing("configuration reloaded").await;
+    // Reuse the HTTP client, including its existing keep-alive connection.
+    let response = client
+        .post(format!("{}/new/alice?x=1&x=2", adapter.url))
+        .body(b"\x00new request\xff".to_vec())
+        .send()
+        .await
+        .unwrap();
+    let id = assert_binary_success(response, OUTPUT).await;
+    assert_ne!(id, original_id);
+    let invocation = scheduler.receive().await;
+    assert_eq!(invocation.digest, digest);
+    let invocation = invocation.invocation.unwrap();
+    assert_eq!(invocation.payload, b"\x00new request\xff");
+    let context = invocation.context.unwrap();
+    assert_eq!(context.invocation_id, id);
+    assert_eq!(context.values["http.path.name"], "alice");
+    assert_eq!(context.values["http.query"], "x=1&x=2");
+    let response = client
+        .post(format!("{}/invoke", adapter.url))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 404);
+    assert_json_error(response, "not_found").await;
+    assert!(matches!(
+        scheduler.invocations.try_recv(),
+        Err(mpsc::error::TryRecvError::Empty)
+    ));
+}
+
+#[tokio::test]
+async fn reload_publishes_scheduler_routes_and_limits_together_and_preserves_in_flight_calls() {
+    let mut original_scheduler = TestScheduler::with_delay(Duration::from_secs(1)).await;
+    let new_output = b"\x00new scheduler output\xff";
+    let mut new_scheduler = TestScheduler::with_reply_and_delay(
+        Ok(InvokeResponse {
+            result: Some(InvocationResult::Output(new_output.to_vec())),
+        }),
+        Duration::from_millis(400),
+    )
+    .await;
+    let mut adapter = Adapter::with_options(
+        &original_scheduler.endpoint,
+        "max_body_bytes = 4\nrequest_timeout_ms = 2000",
+    )
+    .await;
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(5))
+        .build()
+        .unwrap();
+    let old_client = client.clone();
+    let old_url = format!("{}/invoke", adapter.url);
+    let in_flight = tokio::spawn(async move {
+        old_client
+            .post(old_url)
+            .body(b"\x00old".to_vec())
+            .send()
+            .await
+            .unwrap()
+    });
+    // The real scheduler capture is the barrier: this invocation selected the old snapshot.
+    let old_invocation = original_scheduler.receive().await;
+    assert_eq!(
+        old_invocation.digest,
+        "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+    );
+    let old_invocation = old_invocation.invocation.unwrap();
+    assert_eq!(old_invocation.payload, b"\x00old");
+    let old_id = old_invocation.context.unwrap().invocation_id;
+
+    let digest = "1111111111111111111111111111111111111111111111111111111111111111";
+    let routes = route("POST", "/new/{name}", digest);
+    adapter.replace_configuration(
+        &new_scheduler.endpoint,
+        &routes,
+        "max_body_bytes = 8\nrequest_timeout_ms = 150",
+    );
+    adapter.log_containing("configuration reloaded").await;
+    let response = client
+        .post(format!("{}/new/alice", adapter.url))
+        .body(b"\x00new\xff!".to_vec())
+        .send()
+        .await
+        .unwrap();
+    // This would be 404 with old routes, 413 with the old body limit, or 200 with the old timeout.
+    assert_eq!(response.status(), 504);
+    let id = assert_json_error(response, "gateway_timeout").await;
+    let captured = new_scheduler.receive().await;
+    assert_eq!(captured.digest, digest);
+    let captured = captured.invocation.unwrap();
+    assert_eq!(captured.payload, b"\x00new\xff!");
+    let context = captured.context.unwrap();
+    assert_eq!(context.invocation_id, id);
+    assert_eq!(context.values["http.path.name"], "alice");
+
+    // New timeout is 150 ms, but the original 1-second call still has its 2-second budget.
+    assert_eq!(
+        assert_binary_success(in_flight.await.unwrap(), OUTPUT).await,
+        old_id
+    );
+    assert!(matches!(
+        original_scheduler.invocations.try_recv(),
+        Err(mpsc::error::TryRecvError::Empty)
+    ));
+    let response = client
+        .post(format!("{}/new/alice", adapter.url))
+        .body(vec![255; 9])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 413);
+    assert_json_error(response, "payload_too_large").await;
+    assert!(matches!(
+        new_scheduler.invocations.try_recv(),
+        Err(mpsc::error::TryRecvError::Empty)
+    ));
+
+    adapter.replace_configuration(
+        &new_scheduler.endpoint,
+        &routes,
+        "max_body_bytes = 8\nrequest_timeout_ms = 1000",
+    );
+    adapter.log_containing("configuration reloaded").await;
+    let response = client
+        .post(format!("{}/new/alice", adapter.url))
+        .body(b"\x00new\xff!".to_vec())
+        .send()
+        .await
+        .unwrap();
+    let id = assert_binary_success(response, new_output).await;
+    let invocation = new_scheduler.receive().await;
+    assert_eq!(invocation.digest, digest);
+    let invocation = invocation.invocation.unwrap();
+    assert_eq!(invocation.payload, b"\x00new\xff!");
+    assert_eq!(invocation.context.unwrap().invocation_id, id);
+}
+
+async fn assert_original_configuration_serves(
+    adapter: &Adapter,
+    scheduler: &mut TestScheduler,
+    client: &reqwest::Client,
+) {
+    let response = client
+        .post(format!("{}/invoke", adapter.url))
+        .body(b"\x00old".to_vec())
+        .send()
+        .await
+        .unwrap();
+    let id = assert_binary_success(response, OUTPUT).await;
+    let invocation = scheduler.receive().await;
+    assert_eq!(
+        invocation.digest,
+        "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+    );
+    let invocation = invocation.invocation.unwrap();
+    assert_eq!(invocation.payload, b"\x00old");
+    assert_eq!(invocation.context.unwrap().invocation_id, id);
+}
+
+#[tokio::test]
+async fn failed_replacements_retain_the_last_snapshot_and_later_valid_changes_recover() {
+    let mut original_scheduler = TestScheduler::start().await;
+    let mut new_scheduler = TestScheduler::start().await;
+    let mut adapter = Adapter::with_options(
+        &original_scheduler.endpoint,
+        "max_body_bytes = 4\nrequest_timeout_ms = 2000",
+    )
+    .await;
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(5))
+        .build()
+        .unwrap();
+    let original = std::fs::read_to_string(adapter.config_path()).unwrap();
+    let hex = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    let ambiguous = [
+        route("POST", "/users/{id}", hex),
+        route("POST", "/users/{name}", hex),
+    ]
+    .concat();
+    for invalid in [
+        "not TOML".to_owned(),
+        original.replace(DIGEST, "sha256:bad"),
+        original.replace("max_body_bytes = 4", "max_body_bytes = 0"),
+        original.replace("request_timeout_ms = 2000", "request_timeout_ms = 0"),
+        original.replace(&original_scheduler.endpoint, "invalid scheduler endpoint"),
+        configuration(&new_scheduler.endpoint, &ambiguous, "max_body_bytes = 8"),
+        original.replace("127.0.0.1:0", "127.0.0.1:8081"),
+    ] {
+        adapter.replace_text(&invalid);
+        let log = adapter.log_containing("configuration reload failed").await;
+        assert!(log.contains("retaining last valid snapshot"));
+        assert_original_configuration_serves(&adapter, &mut original_scheduler, &client).await;
+        assert!(matches!(
+            new_scheduler.invocations.try_recv(),
+            Err(mpsc::error::TryRecvError::Empty)
+        ));
+    }
+
+    std::fs::remove_file(adapter.config_path()).unwrap();
+    let log = adapter.log_containing("configuration reload failed").await;
+    assert!(log.contains("reading configuration"));
+    assert_original_configuration_serves(&adapter, &mut original_scheduler, &client).await;
+    // Identical old bytes must still be eligible after an unreadable interval.
+    adapter.replace_text(&original);
+    adapter.log_containing("configuration reloaded").await;
+    assert_original_configuration_serves(&adapter, &mut original_scheduler, &client).await;
+
+    std::fs::remove_file(adapter.config_path()).unwrap();
+    std::fs::create_dir(adapter.config_path()).unwrap();
+    // A directory is unreadable as TOML, even when tests run with elevated privileges.
+    let unreadable = std::fs::read_to_string(adapter.config_path())
+        .unwrap_err()
+        .to_string();
+    adapter.log_containing(&unreadable).await;
+    assert_original_configuration_serves(&adapter, &mut original_scheduler, &client).await;
+    std::fs::remove_dir(adapter.config_path()).unwrap();
+    let new_digest = "1111111111111111111111111111111111111111111111111111111111111111";
+    adapter.replace_configuration(
+        &new_scheduler.endpoint,
+        &route("POST", "/recovered", new_digest),
+        "max_body_bytes = 8\nrequest_timeout_ms = 1000",
+    );
+    adapter.log_containing("configuration reloaded").await;
+    let response = client
+        .post(format!("{}/recovered", adapter.url))
+        .body(b"\x00new\xff!".to_vec())
+        .send()
+        .await
+        .unwrap();
+    let id = assert_binary_success(response, OUTPUT).await;
+    let invocation = new_scheduler.receive().await;
+    assert_eq!(invocation.digest, new_digest);
+    let invocation = invocation.invocation.unwrap();
+    assert_eq!(invocation.payload, b"\x00new\xff!");
+    assert_eq!(invocation.context.unwrap().invocation_id, id);
+    let response = client
+        .post(format!("{}/invoke", adapter.url))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 404);
+    assert_json_error(response, "not_found").await;
 }
 
 #[tokio::test]

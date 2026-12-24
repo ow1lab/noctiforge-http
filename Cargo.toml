@@ -5,6 +5,7 @@ edition = "2024"
 
 [dependencies]
 anyhow = "1"
+arc-swap = "1"
 bytes = "1"
 http = "1"
 http-body-util = "0.1"
@@ -14,7 +15,7 @@ clap = { version = "4", features = ["derive"] }
 noctiforge-protocol = { git = "https://github.com/ow1lab/NoctiForge.git" }
 percent-encoding = "2"
 serde = { version = "1", features = ["derive"] }
-tokio = { version = "1", features = ["macros", "rt-multi-thread", "net", "signal"] }
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "net", "signal", "fs", "sync", "time"] }
 toml = "0.9"
 tonic = "0.14"
 uuid = { version = "1", features = ["v4"] }

@@ -45,6 +45,43 @@ artifact's **manifest digest**, not its blob digest. The adapter sends the diges
 as bare lowercase hex, matching upstream's digest representation. Different
 methods may share a path.
 
+### Configuration reload
+
+The adapter polls the explicitly configured path's contents every 100 ms. It
+follows the path rather than a previously opened file, so atomic replacement,
+removal/recreation, and temporary read failures do not detach the watcher.
+Relative `--config` paths are anchored to the startup working directory.
+
+Deploy a complete file by writing a replacement **on the same filesystem**, then
+renaming it over the configured path:
+
+```sh
+# The running CLI was started with --config /path/to/adapter.toml
+cp deployment.toml /path/to/adapter.toml.next
+mv /path/to/adapter.toml.next /path/to/adapter.toml
+```
+
+A changed file is parsed and its complete invocation route table, scheduler
+endpoint, and limits validated before activation. Valid routes, artifact digests,
+scheduler connection, and request limits are published as one immutable snapshot.
+New requests, including requests on existing keep-alive connections, use the new
+snapshot. An in-flight request retains its original route, digest, scheduler, and
+body/timeout budget until it finishes.
+
+Invalid TOML, ambiguous routes, invalid settings, and missing/unreadable files
+produce a private stderr diagnostic while the last valid snapshot keeps serving.
+The watcher remains eligible for subsequent changes, including restoration of
+identical known-good bytes after a read failure. Unchanged contents/read errors
+are not repeatedly logged. Reload diagnostics escape multi-line errors onto one
+line. Scheduler connectivity is not a configuration-validation check: a valid
+new endpoint activates even if it is temporarily unavailable, then invocations
+return the normal safe 503 error.
+
+`listen` is fixed for the process. A replacement that changes it is rejected in
+full with a restart-required diagnostic; restart the CLI to move the listener.
+Other changes do not require a restart. Prefer atomic replacement to avoid
+publishing a valid but unintended intermediate file during an in-place edit.
+
 ### Request limits
 
 Optional top-level TOML settings (place them before any `[[routes]]` entries):
@@ -166,10 +203,9 @@ Authentication, TLS termination, rate limiting, and CORS are not built in. Use a
 reverse proxy where those protections are needed. Never expose the scheduler's
 unauthenticated gRPC listener publicly. See the [public-boundary ADR](docs/adr/0001-public-http-boundary.md).
 
-This implements invocation routing, safe correlated errors, and configurable
-request limits from the [adapter design](docs/http-adapter.md). Hot reload and
-reproducible Nix packaging remain separate follow-up tickets.
-Configuration is currently read only at startup; restart after edits.
+This implements invocation routing, safe correlated errors, configurable request
+limits, and atomic configuration reload from the [adapter design](docs/http-adapter.md).
+Reproducible Nix packaging remains a separate follow-up ticket.
 
 ## Tests
 
@@ -185,4 +221,6 @@ causes are correlated with the public response ID, never leaked in public JSON.
 No running NoctiForge cluster is needed for tests. The default-listener test
 requires local port 8080 to be available. The default-timeout test uses real
 wall-clock time (about 32 seconds) to verify the 30-second default and a raised
-budget concurrently.
+budget concurrently. Reload tests atomically replace temporary TOML, switch
+schedulers and limits, retain in-flight calls, and recover after invalid, missing,
+and unreadable replacements without restarting the CLI.

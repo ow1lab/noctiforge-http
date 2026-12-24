@@ -1,4 +1,4 @@
-use std::{net::SocketAddr, path::Path, time::Duration};
+use std::{net::SocketAddr, time::Duration};
 
 use anyhow::{Context, ensure};
 use serde::Deserialize;
@@ -39,12 +39,9 @@ fn default_request_timeout_ms() -> u64 {
 }
 
 impl Config {
-    pub fn load(path: &Path) -> anyhow::Result<Self> {
-        let text = std::fs::read_to_string(path)
-            .with_context(|| format!("reading configuration {}", path.display()))?;
-        let file: FileConfig = toml::from_str(&text)
-            .with_context(|| format!("parsing configuration {}", path.display()))?;
-        Self::validate(file).with_context(|| format!("validating configuration {}", path.display()))
+    pub fn parse(text: &str) -> anyhow::Result<Self> {
+        let file: FileConfig = toml::from_str(text).context("parsing configuration")?;
+        Self::validate(file).context("validating configuration")
     }
 
     fn validate(file: FileConfig) -> anyhow::Result<Self> {
