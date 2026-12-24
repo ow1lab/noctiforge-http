@@ -68,15 +68,16 @@ def main():
                 if line.startswith("listening on "):
                     address = line.removeprefix("listening on ")
                     break
-            connection = http.client.HTTPConnection(address, timeout=10)
             ids = set()
-            try:
-                for method, path, status, code in [
-                    ("GET", "/runtime-only", 405, "method_not_allowed"),
-                    ("POST", "/not-configured", 404, "not_found"),
-                    ("POST", "/runtime-only", 503, "service_unavailable"),
-                ]:
-                    connection.request(method, path, body=b"\x00runtime payload\xff")
+            for method, path, body, status, code in [
+                ("GET", "/runtime-only", None, 405, "method_not_allowed"),
+                ("POST", "/not-configured", None, 404, "not_found"),
+                ("POST", "/runtime-only", b"\x00runtime payload\xff", 503, "service_unavailable"),
+            ]:
+                # Early routing errors may close a connection with an unread body.
+                connection = http.client.HTTPConnection(address, timeout=10)
+                try:
+                    connection.request(method, path, body=body)
                     response = connection.getresponse()
                     assert response.status == status, (response.status, logs)
                     assert response.getheader("Content-Type") == "application/json"
@@ -85,8 +86,8 @@ def main():
                     assert invocation_id not in ids
                     ids.add(invocation_id)
                     assert json.loads(response.read()) == {"error": code}
-            finally:
-                connection.close()
+                finally:
+                    connection.close()
             assert process.poll() is None, "App stopped unexpectedly"
         finally:
             try:
