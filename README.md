@@ -45,6 +45,37 @@ artifact's **manifest digest**, not its blob digest. The adapter sends the diges
 as bare lowercase hex, matching upstream's digest representation. Different
 methods may share a path.
 
+### Request limits
+
+Optional top-level TOML settings (place them before any `[[routes]]` entries):
+
+| Setting | Default | Meaning |
+| --- | --- | --- |
+| `max_body_bytes` | `1048576` (1 MiB) | Maximum HTTP request body bytes, inclusive |
+| `request_timeout_ms` | `30000` (30 seconds) | Shared body-reading and scheduler-invocation budget, in milliseconds |
+
+Both must be positive integers; zero, negative, non-integer, and out-of-range
+values fail startup validation. For example, to allow a 2 MiB body and 45 seconds:
+
+```toml
+max_body_bytes = 2097152
+request_timeout_ms = 45000
+```
+
+The body limit counts payload bytes, not chunked-transfer framing, and is enforced
+while reading, even without `Content-Length`. Oversized bodies return 413 without
+invoking the scheduler. Allowed body bytes are never rewritten.
+
+The timeout starts when the parsed HTTP request reaches the handler and covers
+routing, body reading, and waiting for the scheduler together. Reading the body
+does **not** reset the scheduler's budget. A stalled upload or invocation returns
+504 with the same safe error/ID contract. Connection setup, header parsing, and
+sending the response to a slow client are outside this handler timeout.
+
+On timeout the pending invocation future is dropped; this is not a guarantee of
+worker-side execution cancellation. Scheduler/worker deadlines and gRPC message
+limits still apply independently when adapter limits are raised.
+
 ### Invocation route patterns
 
 A path can be literal (`/users/me`) or contain named, whole-segment captures:
@@ -80,8 +111,8 @@ Nonoverlapping patterns may share capture positions.
   value. `+` stays `+`. Captures must decode to valid UTF-8; otherwise return 400.
   Literals are never decoded for matching (`/users/%6De` does not match the literal
   `/users/me`, but can match `/users/{id}`).
-- HTTP body bytes become invocation payload bytes without rewriting. The current
-  body limit is 1 MiB.
+- HTTP body bytes become invocation payload bytes without rewriting. The body
+  limit is configured by `max_body_bytes` and defaults to 1 MiB.
 - A fresh UUID is sent in `context.invocation_id`. The string context values
   `http.method`, `http.path`, and `http.query` describe the request. The query is
   raw (without `?`), preserving repeated keys and encoding; absent queries yield
@@ -105,10 +136,10 @@ error body. As required by HTTP, HEAD responses carry headers but no body.
 | Malformed path encoding, invalid capture UTF-8, or malformed request body | 400 | `bad_request` |
 | No matching invocation route path | 404 | `not_found` |
 | No configured method for a matching path | 405 | `method_not_allowed` |
-| Body exceeds the current 1 MiB limit | 413 | `payload_too_large` |
+| Body exceeds `max_body_bytes` | 413 | `payload_too_large` |
 | Scheduler/worker gRPC `ResourceExhausted` | 429 | `resource_exhausted` |
 | Unreachable scheduler or gRPC `Unavailable` | 503 | `service_unavailable` |
-| Upstream gRPC `DeadlineExceeded` | 504 | `gateway_timeout` |
+| Handler exceeds `request_timeout_ms`, or upstream gRPC `DeadlineExceeded` | 504 | `gateway_timeout` |
 | Function `Problem`, missing result, or any other gRPC failure | 500 | `internal_error` |
 
 A backend `NotFound` or `InvalidArgument` is an internal invocation failure, not a
@@ -127,19 +158,17 @@ same log line. The adapter does not log request headers, cookies, or payloads.
 Caller identity headers are not trusted, and a caller-supplied invocation ID is
 ignored.
 Routing failure logs include the request method and raw path, but not the query.
-All application errors use the same response/logging helper, including routing
-and body failures, so future limits can retain this contract.
+All application errors use the same response/logging helper, including routing,
+body-limit, and timeout failures.
 
 **Security:** Anyone who can reach the HTTP listener can invoke configured routes.
 Authentication, TLS termination, rate limiting, and CORS are not built in. Use a
 reverse proxy where those protections are needed. Never expose the scheduler's
 unauthenticated gRPC listener publicly. See the [public-boundary ADR](docs/adr/0001-public-http-boundary.md).
 
-This implements literal and parameterized invocation routing and safe,
-correlated errors from the [adapter design](docs/http-adapter.md). Configurable
-body/timeout limits, hot reload, and reproducible Nix packaging are separate
-follow-up tickets. An upstream deadline can already produce 504; the adapter does
-not yet impose its own configurable invocation timeout.
+This implements invocation routing, safe correlated errors, and configurable
+request limits from the [adapter design](docs/http-adapter.md). Hot reload and
+reproducible Nix packaging remain separate follow-up tickets.
 Configuration is currently read only at startup; restart after edits.
 
 ## Tests
@@ -154,4 +183,6 @@ requests, and capture invocations using a local fake scheduler implementing the
 real upstream protocol. Failure cases also capture stderr to verify private
 causes are correlated with the public response ID, never leaked in public JSON.
 No running NoctiForge cluster is needed for tests. The default-listener test
-requires local port 8080 to be available.
+requires local port 8080 to be available. The default-timeout test uses real
+wall-clock time (about 32 seconds) to verify the 30-second default and a raised
+budget concurrently.
