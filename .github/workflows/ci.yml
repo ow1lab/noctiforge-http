@@ -1,0 +1,46 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    name: ${{ matrix.system }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - system: x86_64-linux
+            runner: ubuntu-24.04
+          - system: aarch64-linux
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: cachix/install-nix-action@v31
+        with:
+          extra_nix_config: |
+            experimental-features = nix-command flakes
+      - name: Validate locked flake outputs for all systems
+        run: nix flake check --all-systems --no-build --no-update-lock-file
+      - name: Build default package and verify adapter CLI
+        run: bash tests/nix/package.sh
+      - name: Run flake app with runtime deployment configuration
+        run: nix develop --no-update-lock-file --command python3 tests/nix/app.py
+      - name: Consume package from a separate flake
+        run: nix develop --no-update-lock-file --command bash tests/nix/consumer.sh
+      - name: Run Rust tests, formatting, and Clippy
+        run: nix flake check --no-update-lock-file --print-build-logs
+      - name: Check packaging script and Nix formatting
+        run: |
+          nix develop --no-update-lock-file --command shellcheck tests/nix/*.sh
+          nix fmt --no-update-lock-file -- --check flake.nix tests/nix/consumer/flake.nix

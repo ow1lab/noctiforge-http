@@ -8,6 +8,63 @@ fetch artifacts, or let callers select a scheduler or digest.
 
 ## Build and run
 
+### Nix
+
+The locked flake supports **x86_64-linux** and **aarch64-linux**. Enable Nix's
+`nix-command` and `flakes` experimental features, then run from this checkout:
+
+```sh
+nix build .# --no-update-lock-file
+cp examples/adapter.toml /tmp/adapter.toml
+# Edit the file: set your private scheduler endpoint and artifact manifest digest.
+./result/bin/noctiforge-http --config /tmp/adapter.toml
+# Or run the default flake app:
+nix run .# --no-update-lock-file -- --config /tmp/adapter.toml
+```
+
+Both `packages.<system>.default` and `packages.<system>.noctiforge-http` expose the
+adapter CLI; `apps.<system>.default` runs it. The package installs the executable,
+not deployment-specific TOML. Keep the runtime file outside the Nix store (for
+example `/etc/noctiforge-http/adapter.toml`) so CI/CD can atomically replace it
+without rebuilding the package. Protect configuration write access and logs.
+
+`flake.lock` pins Nixpkgs (including Rust and `protoc`) and Crane. Crane vendors
+registry dependencies and the Git protocol revision resolved in `Cargo.lock`.
+The protocol build expects workspace-level proto files; the vendor hook copies
+those unchanged files from **that same locked checkout**, then changes only
+build-script filesystem paths. There is no separate or divergent schema.
+
+To run without a local checkout, use
+`nix run github:ow1lab/noctiforge-http -- --config /etc/noctiforge-http/adapter.toml`.
+Pin the adapter's Git revision in that URL, or consume it through a downstream
+lockfile, when you need a fixed adapter version as well as locked dependencies.
+
+#### Consume from another flake
+
+```nix
+{
+  inputs.adapter.url = "github:ow1lab/noctiforge-http";
+
+  outputs = { adapter, ... }: {
+    packages.x86_64-linux.default = adapter.packages.x86_64-linux.default;
+  };
+}
+```
+
+Run `nix flake lock` in the consuming project and commit its `flake.lock`, then
+`nix build` or `nix run .# -- --config /etc/noctiforge-http/adapter.toml`.
+Use `aarch64-linux` instead on ARM64 Linux. An existing deployment flake can also
+use `adapter.packages.${system}.default` in its package list or service command;
+pass the deployment's config path as a runtime argument, not a build input.
+
+The listener defaults to loopback. Binding it publicly is intentionally
+**unauthenticated**: anyone who can reach it can invoke configured invocation
+routes. Keep the scheduler's gRPC listener on a private network. Use a reverse
+proxy for authentication, TLS, rate limiting, or CORS; Nix packaging does not add
+these protections. See the [public-boundary ADR](docs/adr/0001-public-http-boundary.md).
+
+### Cargo
+
 Install Rust (edition 2024), a C linker, and `protoc`, then:
 
 ```sh
@@ -17,12 +74,8 @@ cp examples/adapter.toml /tmp/adapter.toml
 cargo run --locked -- --config /tmp/adapter.toml
 ```
 
-On Nix, the development commands can be run without installing those tools:
-
-```sh
-nix shell nixpkgs#cargo nixpkgs#rustc nixpkgs#protobuf nixpkgs#stdenv.cc \
-  --command cargo run --locked -- --config /tmp/adapter.toml
-```
+For locked development tools, run `nix develop` before the Cargo commands. The
+shell also includes Python, jq, ShellCheck, and nixfmt for the packaging checks.
 
 A reachable scheduler with a worker and the configured artifact is required for a
 successful invocation. With the example's `POST /invoke` route:
@@ -204,10 +257,31 @@ reverse proxy where those protections are needed. Never expose the scheduler's
 unauthenticated gRPC listener publicly. See the [public-boundary ADR](docs/adr/0001-public-http-boundary.md).
 
 This implements invocation routing, safe correlated errors, configurable request
-limits, and atomic configuration reload from the [adapter design](docs/http-adapter.md).
-Reproducible Nix packaging remains a separate follow-up ticket.
+limits, atomic configuration reload, and locked Nix packaging from the
+[adapter design](docs/http-adapter.md).
 
 ## Tests
+
+From the repository root, reproduce CI's package/app/consumer checks:
+
+```sh
+nix flake check --all-systems --no-build --no-update-lock-file
+bash tests/nix/package.sh
+nix develop --no-update-lock-file --command python3 tests/nix/app.py
+nix develop --no-update-lock-file --command bash tests/nix/consumer.sh
+nix flake check --no-update-lock-file --print-build-logs
+nix develop --no-update-lock-file --command shellcheck tests/nix/*.sh
+nix fmt --no-update-lock-file -- --check flake.nix tests/nix/consumer/flake.nix
+```
+
+CI performs native builds on both supported Linux architectures. Packaging checks
+observe the installed CLI, the real flake app with temporary runtime TOML and
+HTTP requests, and a separate consuming flake. They do not assert internal
+Nix derivation layout. The downstream smoke test freezes the current Git-filtered
+checkout as an immutable flake source, so it also works with staged new files.
+
+`nix flake check` runs Rust formatting, Clippy with warnings denied, and the full
+Rust test suite in the build sandbox. Alternatively, in `nix develop`:
 
 ```sh
 cargo check --locked --all-targets
