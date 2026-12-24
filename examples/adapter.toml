@@ -9,3 +9,9 @@ method = "POST"
 path = "/invoke"
 # Replace with the SHA-256 manifest digest of an artifact available to your cluster.
 artifact = "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+
+# Captures match one raw segment and are decoded into http.path.<name> context.
+[[routes]]
+method = "GET"
+path = "/users/{id}"
+artifact = "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"

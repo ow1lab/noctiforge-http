@@ -90,7 +90,7 @@ artifact = "{DIGEST}"
         valid.replace("/invoke", "relative"),
         valid.replace("/invoke", "/invoke?query"),
         valid.replace("/invoke", "/invoke#fragment"),
-        valid.replace("/invoke", "/invoke/{capture}"),
+        valid.replace("/invoke", "/invoke/{"),
         valid.replace("/invoke", "/invoke/%ZZ"),
         valid.replace("artifact =", "unknown_key ="),
         format!(
@@ -101,6 +101,52 @@ artifact = "{DIGEST}"
         eprintln!("startup rejection case {index}");
         std::fs::write(&path, invalid).unwrap();
         assert_rejected(&args);
+    }
+}
+
+#[test]
+fn startup_rejects_malformed_and_ambiguous_invocation_routes_in_either_order() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("config.toml");
+    let args = [std::ffi::OsStr::new("--config"), path.as_os_str()];
+    let cases: &[&[&str]] = &[
+        &["/users/{id}", "/users/{name}"],
+        &["/users/{id}", "/users/{id}"],
+        &["/users/{id}/posts", "/users/me/{section}"],
+        &["/a/{x}/{y}", "/{x}/b/c"],
+        &["/users/{}"],
+        &["/users/{id"],
+        &["/users/id}"],
+        &["/users/{{id}}"],
+        &["/users/{id}/posts/{id}"],
+        &["/users/{first-name}"],
+        &["/users/{1id}"],
+        &["/users/{a.b}"],
+        &["/users/{a b}"],
+        &["/users/{id}suffix"],
+        &["/users/prefix{id}"],
+        &["/users/{*rest}"],
+        &["/users/{id?}"],
+        &["/users/{id}/%2"],
+    ];
+    for patterns in cases {
+        for reverse in [false, true] {
+            let mut patterns = patterns.to_vec();
+            if reverse {
+                patterns.reverse();
+            }
+            eprintln!("startup rejection patterns {patterns:?}");
+            let mut config =
+                "listen = \"127.0.0.1:0\"\nscheduler_endpoint = \"http://127.0.0.1:50051\"\n"
+                    .to_owned();
+            for pattern in patterns {
+                config.push_str(&format!(
+                    "[[routes]]\nmethod = \"POST\"\npath = \"{pattern}\"\nartifact = \"{DIGEST}\"\n"
+                ));
+            }
+            std::fs::write(&path, config).unwrap();
+            assert_rejected(&args);
+        }
     }
 }
 

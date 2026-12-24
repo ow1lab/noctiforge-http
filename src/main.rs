@@ -1,4 +1,5 @@
 mod config;
+mod routing;
 
 use std::{collections::HashMap, convert::Infallible, path::PathBuf, sync::Arc};
 
@@ -76,22 +77,17 @@ async fn handle(app: &App, request: Request) -> Response {
 
 async fn invoke(app: &App, request: Request, id: &str) -> Response {
     let path = request.uri().path();
-    if !config::valid_percent_encoding(path) {
-        return error(StatusCode::BAD_REQUEST, "bad_request");
-    }
-    let Some(route) = app
-        .config
-        .routes
-        .iter()
-        .find(|route| route.path == path && route.method == request.method().as_str())
-    else {
-        return if app.config.routes.iter().any(|route| route.path == path) {
-            error(StatusCode::METHOD_NOT_ALLOWED, "method_not_allowed")
-        } else {
-            error(StatusCode::NOT_FOUND, "not_found")
-        };
+    let selected = match app.config.routes.select(request.method(), path) {
+        Ok(selected) => selected,
+        Err(routing::RouteError::BadRequest) => {
+            return error(StatusCode::BAD_REQUEST, "bad_request");
+        }
+        Err(routing::RouteError::NotFound) => return error(StatusCode::NOT_FOUND, "not_found"),
+        Err(routing::RouteError::MethodNotAllowed) => {
+            return error(StatusCode::METHOD_NOT_ALLOWED, "method_not_allowed");
+        }
     };
-    let values = HashMap::from([
+    let mut values = HashMap::from([
         ("http.method".to_owned(), request.method().to_string()),
         ("http.path".to_owned(), path.to_owned()),
         (
@@ -99,6 +95,12 @@ async fn invoke(app: &App, request: Request, id: &str) -> Response {
             request.uri().query().unwrap_or("").to_owned(),
         ),
     ]);
+    values.extend(
+        selected
+            .captures
+            .into_iter()
+            .map(|(name, value)| (format!("http.path.{name}"), value)),
+    );
     let body = match Limited::new(request.into_body(), 1024 * 1024)
         .collect()
         .await
@@ -107,7 +109,7 @@ async fn invoke(app: &App, request: Request, id: &str) -> Response {
         Err(_) => return error(StatusCode::PAYLOAD_TOO_LARGE, "payload_too_large"),
     };
     let invocation = scheduler::InvokeRequest {
-        digest: route.artifact.clone(),
+        digest: selected.artifact.to_owned(),
         invocation: Some(invocation::InvokeRequest {
             payload: body.to_vec(),
             context: Some(invocation::Context {
