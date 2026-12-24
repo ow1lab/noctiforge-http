@@ -693,6 +693,7 @@ dependencies = [
  "hyper",
  "hyper-util",
  "noctiforge-protocol",
+ "percent-encoding",
  "reqwest",
  "serde",
  "tempfile",
