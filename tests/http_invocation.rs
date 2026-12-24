@@ -1,4 +1,5 @@
 use std::{
+    io::{BufRead, BufReader},
     process::{Child, Command, Stdio},
     time::Duration,
 };
@@ -11,7 +12,10 @@ use noctiforge_protocol::{
     },
 };
 use tempfile::TempDir;
-use tokio::{net::TcpListener, sync::mpsc};
+use tokio::{
+    net::TcpListener,
+    sync::{mpsc, oneshot},
+};
 use tokio_stream::wrappers::TcpListenerStream;
 use tonic::{Request, Response, Status};
 
@@ -85,48 +89,54 @@ artifact = "{DIGEST}"
 
     async fn with_routes(scheduler: &str, routes: &str) -> Self {
         let config = tempfile::tempdir().unwrap();
-        // Reserve an ephemeral port until just before spawning the child.
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let address = listener.local_addr().unwrap();
         let path = config.path().join("adapter.toml");
         std::fs::write(
             &path,
             format!(
                 r#"
-listen = "{address}"
+listen = "127.0.0.1:0"
 scheduler_endpoint = "{scheduler}"
 {routes}
 "#
             ),
         )
         .unwrap();
-        drop(listener);
         let child = Command::new(env!("CARGO_BIN_EXE_noctiforge-http"))
             .arg("--config")
             .arg(path)
             .stdout(Stdio::null())
-            .stderr(Stdio::inherit())
+            .stderr(Stdio::piped())
             .spawn()
             .unwrap();
         let mut adapter = Self {
             child,
             _config: config,
-            url: format!("http://{address}"),
+            url: String::new(),
         };
-        tokio::time::timeout(Duration::from_secs(10), async {
-            loop {
-                assert!(
-                    adapter.child.try_wait().unwrap().is_none(),
-                    "adapter exited before listening"
-                );
-                if tokio::net::TcpStream::connect(address).await.is_ok() {
-                    break;
-                }
-                tokio::time::sleep(Duration::from_millis(20)).await;
+        let stderr = adapter.child.stderr.take().unwrap();
+        let (ready, readiness) = oneshot::channel();
+        std::thread::spawn(move || {
+            let mut lines = BufReader::new(stderr).lines();
+            let _ = ready.send(lines.next().transpose());
+            for line in lines {
+                eprintln!("{}", line.unwrap());
             }
-        })
-        .await
-        .expect("adapter did not listen");
+        });
+        let line = tokio::time::timeout(Duration::from_secs(10), readiness)
+            .await
+            .expect("adapter did not report readiness")
+            .expect("readiness reader stopped")
+            .expect("reading adapter stderr")
+            .expect("adapter exited before listening");
+        let address: std::net::SocketAddr = line
+            .strip_prefix("listening on ")
+            .unwrap_or_else(|| panic!("adapter did not listen: {line}"))
+            .parse()
+            .unwrap();
+        assert!(address.ip().is_loopback());
+        assert_ne!(address.port(), 0);
+        assert!(adapter.child.try_wait().unwrap().is_none());
+        adapter.url = format!("http://{address}");
         adapter
     }
 }
@@ -217,15 +227,8 @@ artifact = "{DIGEST}"
 
 #[tokio::test]
 async fn literal_invocation_preserves_bytes_and_supplies_fresh_http_context() {
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let endpoint = format!("http://{}", listener.local_addr().unwrap());
-    let (tx, mut invocations) = mpsc::unbounded_channel();
-    let server = tokio::spawn(
-        tonic::transport::Server::builder()
-            .add_service(SchedulerServiceServer::new(FakeScheduler(tx)))
-            .serve_with_incoming(TcpListenerStream::new(listener)),
-    );
-    let adapter = Adapter::start(&endpoint).await;
+    let mut scheduler = TestScheduler::start().await;
+    let adapter = Adapter::start(&scheduler.endpoint).await;
     let client = reqwest::Client::new();
     let mut previous_id = String::new();
     for query in ["?key=one&key=two&raw=%2F+%20", ""] {
@@ -251,10 +254,7 @@ async fn literal_invocation_preserves_bytes_and_supplies_fresh_http_context() {
         assert_ne!(id, previous_id);
         uuid::Uuid::parse_str(&id).unwrap();
         assert_eq!(response.bytes().await.unwrap().as_ref(), OUTPUT);
-        let captured = tokio::time::timeout(Duration::from_secs(2), invocations.recv())
-            .await
-            .unwrap()
-            .unwrap();
+        let captured = scheduler.receive().await;
         assert_eq!(
             captured.digest,
             "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
@@ -272,7 +272,6 @@ async fn literal_invocation_preserves_bytes_and_supplies_fresh_http_context() {
         );
         previous_id = id;
     }
-    server.abort();
 }
 
 #[tokio::test]
