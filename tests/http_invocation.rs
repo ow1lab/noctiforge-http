@@ -211,6 +211,20 @@ impl Drop for TestScheduler {
     }
 }
 
+async fn assert_json_error(response: reqwest::Response, code: &str) -> String {
+    assert_eq!(response.headers()["content-type"], "application/json");
+    let id = response.headers()["x-invocation-id"]
+        .to_str()
+        .unwrap()
+        .to_owned();
+    uuid::Uuid::parse_str(&id).unwrap();
+    assert_eq!(
+        response.text().await.unwrap(),
+        format!(r#"{{"error":"{code}"}}"#)
+    );
+    id
+}
+
 #[tokio::test]
 async fn scheduler_failures_return_safe_correlated_errors_without_forwarding_identity() {
     let client = reqwest::Client::builder()
@@ -257,18 +271,9 @@ async fn scheduler_failures_return_safe_correlated_errors_without_forwarding_ide
             .await
             .unwrap();
         assert_eq!(response.status(), status, "gRPC {code:?}");
-        assert_eq!(response.headers()["content-type"], "application/json");
-        let id = response.headers()["x-invocation-id"]
-            .to_str()
-            .unwrap()
-            .to_owned();
-        uuid::Uuid::parse_str(&id).unwrap();
+        let id = assert_json_error(response, public_error).await;
         assert_ne!(id, caller_id);
         assert!(ids.insert(id.clone()));
-        assert_eq!(
-            response.text().await.unwrap(),
-            format!(r#"{{"error":"{public_error}"}}"#)
-        );
         let captured = scheduler.receive_rpc().await;
         for header in [
             "x-invocation-id",
@@ -327,16 +332,7 @@ async fn unreachable_scheduler_returns_safe_correlated_service_unavailable() {
         .await
         .unwrap();
     assert_eq!(response.status(), 503);
-    assert_eq!(response.headers()["content-type"], "application/json");
-    let id = response.headers()["x-invocation-id"]
-        .to_str()
-        .unwrap()
-        .to_owned();
-    uuid::Uuid::parse_str(&id).unwrap();
-    assert_eq!(
-        response.text().await.unwrap(),
-        r#"{"error":"service_unavailable"}"#
-    );
+    let id = assert_json_error(response, "service_unavailable").await;
     let log = adapter.failure_log(&id).await;
     assert!(
         log.contains("Unavailable"),
@@ -381,16 +377,7 @@ async fn function_problems_and_missing_results_return_generic_correlated_interna
             .await
             .unwrap();
         assert_eq!(response.status(), 500);
-        assert_eq!(response.headers()["content-type"], "application/json");
-        let id = response.headers()["x-invocation-id"]
-            .to_str()
-            .unwrap()
-            .to_owned();
-        uuid::Uuid::parse_str(&id).unwrap();
-        assert_eq!(
-            response.text().await.unwrap(),
-            r#"{"error":"internal_error"}"#
-        );
+        let id = assert_json_error(response, "internal_error").await;
         assert_eq!(
             scheduler
                 .receive()
@@ -452,19 +439,19 @@ async fn adapter_errors_return_safe_json_and_log_the_generated_id_without_invoki
             .await
             .unwrap();
         assert_eq!(response.status(), status, "{method} {path}");
-        assert_eq!(response.headers()["content-type"], "application/json");
-        let id = response.headers()["x-invocation-id"]
-            .to_str()
-            .unwrap()
-            .to_owned();
-        uuid::Uuid::parse_str(&id).unwrap();
-        assert!(ids.insert(id.clone()));
-        let body = response.text().await.unwrap();
-        if method == "HEAD" {
-            assert!(body.is_empty());
+        let id = if method == "HEAD" {
+            assert_eq!(response.headers()["content-type"], "application/json");
+            let id = response.headers()["x-invocation-id"]
+                .to_str()
+                .unwrap()
+                .to_owned();
+            uuid::Uuid::parse_str(&id).unwrap();
+            assert!(response.text().await.unwrap().is_empty());
+            id
         } else {
-            assert_eq!(body, format!(r#"{{"error":"{code}"}}"#));
-        }
+            assert_json_error(response, code).await
+        };
+        assert!(ids.insert(id.clone()));
         let log = adapter.failure_log(&id).await;
         assert!(log.contains(code), "missing error classification: {log}");
         if status == 413 {
