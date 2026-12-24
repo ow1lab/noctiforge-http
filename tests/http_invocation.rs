@@ -249,6 +249,21 @@ async fn assert_json_error(response: reqwest::Response, code: &str) -> String {
     id
 }
 
+async fn assert_binary_success(response: reqwest::Response, expected_body: &[u8]) -> String {
+    assert_eq!(response.status(), 200);
+    assert_eq!(
+        response.headers()["content-type"],
+        "application/octet-stream"
+    );
+    let id = response.headers()["x-invocation-id"]
+        .to_str()
+        .unwrap()
+        .to_owned();
+    uuid::Uuid::parse_str(&id).unwrap();
+    assert_eq!(response.bytes().await.unwrap().as_ref(), expected_body);
+    id
+}
+
 #[tokio::test]
 async fn body_limits_preserve_allowed_bytes_and_reject_bodies_one_byte_over_the_limit() {
     let client = reqwest::Client::builder()
@@ -270,16 +285,7 @@ async fn body_limits_preserve_allowed_bytes_and_reject_bodies_one_byte_over_the_
             .await
             .unwrap();
         assert_eq!(response.status(), 200, "{options}");
-        assert_eq!(
-            response.headers()["content-type"],
-            "application/octet-stream"
-        );
-        let id = response.headers()["x-invocation-id"]
-            .to_str()
-            .unwrap()
-            .to_owned();
-        uuid::Uuid::parse_str(&id).unwrap();
-        assert_eq!(response.bytes().await.unwrap().as_ref(), OUTPUT);
+        let id = assert_binary_success(response, OUTPUT).await;
         let invocation = scheduler.receive().await.invocation.unwrap();
         assert_eq!(
             invocation.payload, payload,
@@ -349,17 +355,7 @@ async fn configured_timeouts_bound_invocations_and_permit_longer_successful_call
             assert!(!log.contains("caller-controlled"));
             id
         } else {
-            assert_eq!(
-                response.headers()["content-type"],
-                "application/octet-stream"
-            );
-            let id = response.headers()["x-invocation-id"]
-                .to_str()
-                .unwrap()
-                .to_owned();
-            uuid::Uuid::parse_str(&id).unwrap();
-            assert_eq!(response.bytes().await.unwrap().as_ref(), OUTPUT);
-            id
+            assert_binary_success(response, OUTPUT).await
         };
         let invocation = scheduler.receive().await.invocation.unwrap();
         assert_eq!(invocation.payload, b"\x00request\xff");
@@ -511,19 +507,9 @@ async fn default_timeout_is_thirty_seconds_and_raised_timeout_allows_longer_invo
     let log = default_adapter.failure_log(&default_id).await;
     assert!(log.contains("gateway_timeout") && log.contains("Elapsed"));
 
-    assert_eq!(raised_response.status(), 200);
     assert!(raised_elapsed >= Duration::from_secs(31));
-    assert_eq!(
-        raised_response.headers()["content-type"],
-        "application/octet-stream"
-    );
-    let raised_id = raised_response.headers()["x-invocation-id"]
-        .to_str()
-        .unwrap()
-        .to_owned();
-    uuid::Uuid::parse_str(&raised_id).unwrap();
+    let raised_id = assert_binary_success(raised_response, OUTPUT).await;
     assert_ne!(default_id, raised_id);
-    assert_eq!(raised_response.bytes().await.unwrap().as_ref(), OUTPUT);
     let expected_ids =
         std::collections::HashMap::from([("case=default", default_id), ("case=raised", raised_id)]);
     let mut seen = std::collections::HashSet::new();
