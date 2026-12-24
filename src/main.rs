@@ -1,0 +1,152 @@
+mod config;
+
+use std::{collections::HashMap, convert::Infallible, path::PathBuf, sync::Arc};
+
+use anyhow::Context as _;
+use bytes::Bytes;
+use clap::Parser;
+use http::{StatusCode, header};
+use http_body_util::{BodyExt, Full, Limited};
+use hyper::{body::Incoming, server::conn::http1, service::service_fn};
+use hyper_util::rt::TokioIo;
+
+type Request = http::Request<Incoming>;
+type Response = http::Response<Full<Bytes>>;
+use noctiforge_protocol::{
+    invocation::{self, invoke_response::Result as InvocationResult},
+    scheduler::{self, scheduler_service_client::SchedulerServiceClient},
+};
+use tonic::transport::Channel;
+use uuid::Uuid;
+
+#[derive(Parser)]
+#[command(version, about = "Expose configured NoctiForge artifacts over HTTP")]
+struct Args {
+    /// Explicit path to the deployment TOML configuration.
+    #[arg(long)]
+    config: PathBuf,
+}
+
+struct App {
+    config: config::Config,
+    scheduler: SchedulerServiceClient<Channel>,
+}
+
+#[tokio::main]
+async fn main() -> anyhow::Result<()> {
+    let args = Args::parse();
+    let config = config::Config::load(&args.config)?;
+    let endpoint = tonic::transport::Endpoint::from_shared(config.scheduler_endpoint.clone())?;
+    let scheduler = SchedulerServiceClient::new(endpoint.connect_lazy());
+    let listener = tokio::net::TcpListener::bind(config.listen)
+        .await
+        .context("binding HTTP listener")?;
+    eprintln!("listening on {}", listener.local_addr()?);
+    let app = Arc::new(App { config, scheduler });
+    loop {
+        let (stream, peer) = listener
+            .accept()
+            .await
+            .context("accepting HTTP connection")?;
+        let app = Arc::clone(&app);
+        tokio::spawn(async move {
+            let service = service_fn(move |request| {
+                let app = Arc::clone(&app);
+                async move { Ok::<_, Infallible>(handle(&app, request).await) }
+            });
+            if let Err(cause) = http1::Builder::new()
+                .serve_connection(TokioIo::new(stream), service)
+                .await
+            {
+                eprintln!("HTTP connection {peer}: {cause}");
+            }
+        });
+    }
+}
+
+async fn handle(app: &App, request: Request) -> Response {
+    let id = Uuid::new_v4().to_string();
+    let mut response = invoke(app, request, &id).await;
+    response.headers_mut().insert(
+        "x-invocation-id",
+        id.parse().expect("UUID is a valid header"),
+    );
+    response
+}
+
+async fn invoke(app: &App, request: Request, id: &str) -> Response {
+    let path = request.uri().path();
+    if !config::valid_percent_encoding(path) {
+        return error(StatusCode::BAD_REQUEST, "bad_request");
+    }
+    let Some(route) = app
+        .config
+        .routes
+        .iter()
+        .find(|route| route.path == path && route.method == request.method().as_str())
+    else {
+        return if app.config.routes.iter().any(|route| route.path == path) {
+            error(StatusCode::METHOD_NOT_ALLOWED, "method_not_allowed")
+        } else {
+            error(StatusCode::NOT_FOUND, "not_found")
+        };
+    };
+    let values = HashMap::from([
+        ("http.method".to_owned(), request.method().to_string()),
+        ("http.path".to_owned(), path.to_owned()),
+        (
+            "http.query".to_owned(),
+            request.uri().query().unwrap_or("").to_owned(),
+        ),
+    ]);
+    let body = match Limited::new(request.into_body(), 1024 * 1024)
+        .collect()
+        .await
+    {
+        Ok(body) => body.to_bytes(),
+        Err(_) => return error(StatusCode::PAYLOAD_TOO_LARGE, "payload_too_large"),
+    };
+    let invocation = scheduler::InvokeRequest {
+        digest: route.artifact.clone(),
+        invocation: Some(invocation::InvokeRequest {
+            payload: body.to_vec(),
+            context: Some(invocation::Context {
+                invocation_id: id.to_owned(),
+                values,
+            }),
+        }),
+    };
+    match app.scheduler.clone().invoke(invocation).await {
+        Ok(reply) => match reply.into_inner().result {
+            Some(InvocationResult::Output(output)) => {
+                response(StatusCode::OK, "application/octet-stream", output)
+            }
+            problem => {
+                eprintln!("invocation {id}: unexpected scheduler result: {problem:?}");
+                error(StatusCode::INTERNAL_SERVER_ERROR, "internal_error")
+            }
+        },
+        Err(cause) => {
+            eprintln!("invocation {id}: {cause}");
+            error(StatusCode::SERVICE_UNAVAILABLE, "service_unavailable")
+        }
+    }
+}
+
+fn error(status: StatusCode, code: &str) -> Response {
+    response(
+        status,
+        "application/json",
+        format!(r#"{{"error":"{code}"}}"#),
+    )
+}
+
+fn response(status: StatusCode, content_type: &'static str, body: impl Into<Bytes>) -> Response {
+    let mut response = Response::new(Full::new(body.into()));
+    *response.status_mut() = status;
+    response.headers_mut().insert(
+        header::CONTENT_TYPE,
+        http::HeaderValue::from_static(content_type),
+    );
+    response
+}

@@ -1,0 +1,24 @@
+[package]
+name = "noctiforge-http"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+anyhow = "1"
+bytes = "1"
+http = "1"
+http-body-util = "0.1"
+hyper = { version = "1", features = ["http1", "server"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
+clap = { version = "4", features = ["derive"] }
+noctiforge-protocol = { git = "https://github.com/ow1lab/NoctiForge.git" }
+serde = { version = "1", features = ["derive"] }
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "net", "signal"] }
+toml = "0.9"
+tonic = "0.14"
+uuid = { version = "1", features = ["v4"] }
+
+[dev-dependencies]
+reqwest = { version = "0.12", default-features = false }
+tempfile = "3"
+tokio-stream = { version = "0.1", features = ["net"] }
