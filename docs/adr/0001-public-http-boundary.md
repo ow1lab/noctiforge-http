@@ -1,0 +1,3 @@
+# Keep the HTTP adapter public and the scheduler private
+
+The HTTP adapter allows anyone who can reach its listener to invoke explicitly configured routes, while its single scheduler gRPC endpoint remains on a private network. We chose this boundary instead of adding authentication to the adapter: it makes the adapter usable as a simple public API, and deployments that need authentication, TLS termination, rate limiting, or CORS can put a reverse proxy in front. Public exposure is intentional, but it does not make scheduler registration or direct scheduler invocation safe to expose. Adding built-in access controls later will require accounting for existing unauthenticated clients.
