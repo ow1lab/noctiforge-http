@@ -91,13 +91,12 @@ async fn watch(path: PathBuf, initial_text: String, listen: SocketAddr, active: 
             Ok(snapshot) => {
                 // Publish routes, channel, and limits with a single pointer swap.
                 active.current.store(Arc::new(snapshot));
-                eprintln!("configuration reloaded from {}", path.display());
+                eprintln!("configuration reloaded from {path:?}");
             }
             Err(cause) => {
                 let diagnostic = format!("{cause:#}");
                 eprintln!(
-                    "configuration reload failed for {}: cause={diagnostic:?}; retaining last valid snapshot",
-                    path.display()
+                    "configuration reload failed for {path:?}: cause={diagnostic:?}; retaining last valid snapshot"
                 );
             }
         }

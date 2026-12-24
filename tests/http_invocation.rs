@@ -64,6 +64,7 @@ impl SchedulerService for FakeScheduler {
 struct Adapter {
     child: Child,
     directory: TempDir,
+    path: std::path::PathBuf,
     url: String,
     logs: mpsc::UnboundedReceiver<String>,
 }
@@ -101,12 +102,16 @@ artifact = "{DIGEST}"
     }
 
     async fn with_routes_and_options(scheduler: &str, routes: &str, options: &str) -> Self {
+        Self::with_filename(scheduler, routes, options, "adapter.toml").await
+    }
+
+    async fn with_filename(scheduler: &str, routes: &str, options: &str, filename: &str) -> Self {
         let config = tempfile::tempdir().unwrap();
-        let path = config.path().join("adapter.toml");
+        let path = config.path().join(filename);
         std::fs::write(&path, configuration(scheduler, routes, options)).unwrap();
         let child = Command::new(env!("CARGO_BIN_EXE_noctiforge-http"))
             .arg("--config")
-            .arg(path)
+            .arg(&path)
             .stdout(Stdio::null())
             .stderr(Stdio::piped())
             .spawn()
@@ -115,6 +120,7 @@ artifact = "{DIGEST}"
         let mut adapter = Self {
             child,
             directory: config,
+            path,
             url: String::new(),
             logs,
         };
@@ -148,7 +154,7 @@ artifact = "{DIGEST}"
     }
 
     fn config_path(&self) -> std::path::PathBuf {
-        self.directory.path().join("adapter.toml")
+        self.path.clone()
     }
 
     fn replace_text(&self, text: &str) {
@@ -550,6 +556,56 @@ async fn failed_replacements_retain_the_last_snapshot_and_later_valid_changes_re
         .unwrap();
     assert_eq!(response.status(), 404);
     assert_json_error(response, "not_found").await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn reload_diagnostics_escape_newlines_in_configuration_paths() {
+    let mut scheduler = TestScheduler::start().await;
+    let routes = route(
+        "POST",
+        "/invoke",
+        "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+    );
+    let mut adapter = Adapter::with_filename(
+        &scheduler.endpoint,
+        &routes,
+        "",
+        "adapter\nconfiguration.toml",
+    )
+    .await;
+    adapter.replace_text("not TOML");
+    let failure = adapter.log_containing("configuration reload failed").await;
+    assert!(
+        failure.contains("adapter\\nconfiguration.toml"),
+        "unescaped path in diagnostic: {failure:?}"
+    );
+    assert!(failure.contains("retaining last valid snapshot"));
+    assert!(!failure.contains('\n'));
+    adapter.replace_configuration(&scheduler.endpoint, &routes, "");
+    let success = adapter.log_containing("configuration reloaded").await;
+    assert!(
+        success.contains("adapter\\nconfiguration.toml"),
+        "unescaped path in diagnostic: {success:?}"
+    );
+    assert!(!success.contains('\n'));
+    let response = reqwest::Client::new()
+        .post(format!("{}/invoke", adapter.url))
+        .send()
+        .await
+        .unwrap();
+    let id = assert_binary_success(response, OUTPUT).await;
+    assert_eq!(
+        scheduler
+            .receive()
+            .await
+            .invocation
+            .unwrap()
+            .context
+            .unwrap()
+            .invocation_id,
+        id
+    );
 }
 
 #[tokio::test]
