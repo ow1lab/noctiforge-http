@@ -1,4 +1,7 @@
-use std::{net::SocketAddr, time::Duration};
+use std::{
+    net::SocketAddr,
+    time::{Duration, Instant},
+};
 
 use anyhow::{Context, ensure};
 use serde::Deserialize;
@@ -11,6 +14,7 @@ pub struct Config {
     pub routes: InvocationRoutes,
     pub max_body_bytes: usize,
     pub request_timeout: Duration,
+    pub shutdown_grace_period: Duration,
 }
 
 #[derive(Deserialize)]
@@ -24,6 +28,8 @@ struct FileConfig {
     max_body_bytes: usize,
     #[serde(default = "default_request_timeout_ms")]
     request_timeout_ms: u64,
+    #[serde(default = "default_shutdown_grace_period_ms")]
+    shutdown_grace_period_ms: u64,
 }
 
 fn default_listen() -> SocketAddr {
@@ -36,6 +42,20 @@ fn default_max_body_bytes() -> usize {
 
 fn default_request_timeout_ms() -> u64 {
     30_000
+}
+
+fn default_shutdown_grace_period_ms() -> u64 {
+    30_000
+}
+
+fn positive_duration(milliseconds: u64, name: &str) -> anyhow::Result<Duration> {
+    ensure!(milliseconds > 0, "{name} must be a positive integer");
+    let duration = Duration::from_millis(milliseconds);
+    ensure!(
+        Instant::now().checked_add(duration).is_some(),
+        "{name} exceeds the supported deadline range"
+    );
+    Ok(duration)
 }
 
 impl Config {
@@ -64,16 +84,16 @@ impl Config {
             file.max_body_bytes > 0,
             "max_body_bytes must be a positive integer"
         );
-        ensure!(
-            file.request_timeout_ms > 0,
-            "request_timeout_ms must be a positive integer"
-        );
+        let request_timeout = positive_duration(file.request_timeout_ms, "request_timeout_ms")?;
+        let shutdown_grace_period =
+            positive_duration(file.shutdown_grace_period_ms, "shutdown_grace_period_ms")?;
         Ok(Self {
             listen: file.listen,
             scheduler_endpoint: file.scheduler_endpoint,
             routes: InvocationRoutes::new(file.routes)?,
             max_body_bytes: file.max_body_bytes,
-            request_timeout: Duration::from_millis(file.request_timeout_ms),
+            request_timeout,
+            shutdown_grace_period,
         })
     }
 }

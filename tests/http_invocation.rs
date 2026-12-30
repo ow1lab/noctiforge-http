@@ -209,6 +209,32 @@ artifact = "{DIGEST}"
         adapter
     }
 
+    #[cfg(unix)]
+    fn signal(&self, signal: &str) {
+        assert!(
+            Command::new("kill")
+                .args([signal, &self.child.id().to_string()])
+                .status()
+                .unwrap()
+                .success()
+        );
+    }
+
+    #[cfg(unix)]
+    async fn successful_exit(&mut self, bound: Duration) {
+        tokio::time::timeout(bound, async {
+            loop {
+                if let Some(status) = self.child.try_wait().unwrap() {
+                    assert!(status.success(), "gateway exited with {status}");
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("gateway exceeded shutdown bound");
+    }
+
     fn config_path(&self) -> std::path::PathBuf {
         self.path.clone()
     }
@@ -239,6 +265,335 @@ artifact = "{DIGEST}"
         .await
         .unwrap_or_else(|_| panic!("adapter did not log {expected:?}"))
     }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn signals_stop_acceptance_and_drain_in_flight_responses() {
+    for signal in ["-TERM", "-INT"] {
+        let mut scheduler = TestScheduler::with_delay(Duration::from_millis(500)).await;
+        let mut adapter = Adapter::start(&scheduler.endpoint).await;
+        let url = format!("{}/invoke", adapter.url);
+        let request = tokio::spawn(async move {
+            reqwest::Client::new()
+                .post(url)
+                .body("payload")
+                .send()
+                .await
+        });
+        scheduler.receive().await;
+        adapter.signal(signal);
+        adapter.log_containing("shutdown started").await;
+        assert!(
+            tokio::net::TcpStream::connect(adapter.url.trim_start_matches("http://"))
+                .await
+                .is_err()
+        );
+        let response = tokio::time::timeout(Duration::from_secs(3), request)
+            .await
+            .unwrap()
+            .unwrap()
+            .expect("in-flight request was cut off");
+        assert_eq!(response.status(), 200);
+        assert_eq!(response.bytes().await.unwrap().as_ref(), OUTPUT);
+        adapter.successful_exit(Duration::from_secs(2)).await;
+        assert!(
+            tokio::net::TcpStream::connect(adapter.url.trim_start_matches("http://"))
+                .await
+                .is_err()
+        );
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn shutdown_grace_bounds_stalled_invocations_and_connections() {
+    let mut scheduler = TestScheduler::with_delay(Duration::from_secs(60)).await;
+    let mut adapter = Adapter::with_options(
+        &scheduler.endpoint,
+        "shutdown_grace_period_ms = 250\nrequest_timeout_ms = 60000",
+    )
+    .await;
+    let address = adapter.url.trim_start_matches("http://").to_owned();
+    let _idle = tokio::net::TcpStream::connect(&address).await.unwrap();
+    let partial = tokio::net::TcpStream::connect(&address).await.unwrap();
+    partial
+        .try_write(b"POST /invoke HTTP/1.1\r\nHost:")
+        .unwrap();
+    let upload = tokio::net::TcpStream::connect(&address).await.unwrap();
+    upload
+        .try_write(b"POST /invoke HTTP/1.1\r\nHost: local\r\nContent-Length: 100\r\n\r\nx")
+        .unwrap();
+    let url = format!("{}/invoke", adapter.url);
+    let request = tokio::spawn(async move {
+        reqwest::Client::new()
+            .post(url)
+            .body("payload")
+            .send()
+            .await
+    });
+    scheduler.receive().await;
+    let start = std::time::Instant::now();
+    adapter.signal("-TERM");
+    adapter.log_containing("shutdown started").await;
+    assert!(tokio::net::TcpStream::connect(address).await.is_err());
+    adapter.successful_exit(Duration::from_secs(2)).await;
+    assert!(
+        start.elapsed() >= Duration::from_millis(200),
+        "grace was skipped"
+    );
+    adapter.log_containing("grace expired").await;
+    assert!(request.await.unwrap().is_err());
+    assert!(
+        scheduler.invocations.try_recv().is_err(),
+        "incomplete upload was invoked"
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_second_signal_forces_shutdown_without_waiting_for_grace() {
+    for (first, second) in [("-TERM", "-INT"), ("-INT", "-TERM")] {
+        let mut scheduler = TestScheduler::with_delay(Duration::from_secs(60)).await;
+        let mut adapter = Adapter::with_options(
+            &scheduler.endpoint,
+            "shutdown_grace_period_ms = 30000\nrequest_timeout_ms = 60000",
+        )
+        .await;
+        let url = format!("{}/invoke", adapter.url);
+        let request = tokio::spawn(async move { reqwest::Client::new().post(url).send().await });
+        scheduler.receive().await;
+        adapter.signal(first);
+        adapter.log_containing("shutdown started").await;
+        assert!(adapter.child.try_wait().unwrap().is_none());
+        adapter.signal(second);
+        adapter.successful_exit(Duration::from_secs(2)).await;
+        adapter.log_containing("second signal").await;
+        assert!(request.await.unwrap().is_err());
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn shutdown_uses_current_grace_and_stops_configuration_reload() {
+    let mut scheduler = TestScheduler::with_delay(Duration::from_secs(60)).await;
+    let mut adapter = Adapter::start(&scheduler.endpoint).await;
+    let routes =
+        format!("[[routes]]\nmethod = \"POST\"\npath = \"/invoke\"\nartifact = \"{DIGEST}\"");
+    let url = format!("{}/invoke", adapter.url);
+    let request = tokio::spawn(async move { reqwest::Client::new().post(url).send().await });
+    scheduler.receive().await; // This request retains the original 30-second snapshot.
+    adapter.replace_configuration(
+        &scheduler.endpoint,
+        &routes,
+        "shutdown_grace_period_ms = 700",
+    );
+    adapter.log_containing("configuration reloaded").await;
+    let start = std::time::Instant::now();
+    adapter.signal("-TERM");
+    adapter.log_containing("shutdown started").await;
+    adapter.replace_configuration(&scheduler.endpoint, &routes, "shutdown_grace_period_ms = 1");
+    adapter.successful_exit(Duration::from_secs(2)).await;
+    assert!(
+        start.elapsed() >= Duration::from_millis(600),
+        "post-shutdown reload shortened grace"
+    );
+    let mut expired = false;
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while let Some(line) = adapter.logs.recv().await {
+            assert!(
+                !line.contains("configuration reloaded"),
+                "reload published after shutdown: {line}"
+            );
+            expired |= line.contains("grace expired");
+        }
+    })
+    .await
+    .expect("stderr reader did not finish");
+    assert!(expired);
+    assert!(request.await.unwrap().is_err());
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn shutdown_preserves_request_timeout_and_rejects_unadmitted_pipeline() {
+    let mut scheduler = TestScheduler::with_delay(Duration::from_secs(60)).await;
+    let mut adapter = Adapter::with_options(
+        &scheduler.endpoint,
+        "shutdown_grace_period_ms = 3000\nrequest_timeout_ms = 400",
+    )
+    .await;
+    let mut stream =
+        std::net::TcpStream::connect(adapter.url.trim_start_matches("http://")).unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(3)))
+        .unwrap();
+    stream
+        .set_write_timeout(Some(Duration::from_secs(3)))
+        .unwrap();
+    // The second request is buffered on the same connection but has not entered the handler.
+    stream.write_all(b"POST /invoke HTTP/1.1\r\nHost: local\r\nContent-Length: 0\r\n\r\nPOST /invoke HTTP/1.1\r\nHost: local\r\nContent-Length: 0\r\n\r\n").unwrap();
+    scheduler.receive().await;
+    adapter.signal("-TERM");
+    adapter.log_containing("shutdown started").await;
+    let response = tokio::task::spawn_blocking(move || {
+        let mut response = String::new();
+        stream.read_to_string(&mut response).unwrap();
+        response
+    })
+    .await
+    .unwrap();
+    assert!(response.starts_with("HTTP/1.1 504 "), "{response}");
+    assert_eq!(
+        response.matches("HTTP/1.1 ").count(),
+        1,
+        "unadmitted pipeline was served"
+    );
+    assert!(response.ends_with(r#"{"error":"gateway_timeout"}"#));
+    adapter.successful_exit(Duration::from_secs(2)).await;
+    adapter.log_containing("shutdown drained").await;
+    assert!(
+        scheduler.invocations.try_recv().is_err(),
+        "unadmitted pipeline was invoked"
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn an_admitted_upload_can_finish_during_shutdown() {
+    let mut scheduler = TestScheduler::start().await;
+    let mut adapter =
+        Adapter::with_options(&scheduler.endpoint, "shutdown_grace_period_ms = 1500").await;
+    let address = adapter.url.trim_start_matches("http://").to_owned();
+    let mut stream = tokio::task::spawn_blocking(move || {
+        let mut stream = std::net::TcpStream::connect(address).unwrap();
+        stream.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        stream.set_write_timeout(Some(Duration::from_secs(3))).unwrap();
+        stream.write_all(b"POST /invoke HTTP/1.1\r\nHost: local\r\nContent-Length: 4\r\nExpect: 100-continue\r\n\r\n").unwrap();
+        let mut interim = vec![0; b"HTTP/1.1 100 Continue\r\n\r\n".len()];
+        stream.read_exact(&mut interim).unwrap();
+        assert_eq!(interim, b"HTTP/1.1 100 Continue\r\n\r\n");
+        stream
+    }).await.unwrap();
+    // 100 Continue proves the handler is reading the body, without dispatching yet.
+    adapter.signal("-TERM");
+    adapter.log_containing("shutdown started").await;
+    let response = tokio::task::spawn_blocking(move || {
+        stream.write_all(b"body").unwrap();
+        let mut response = Vec::new();
+        stream.read_to_end(&mut response).unwrap();
+        response
+    })
+    .await
+    .unwrap();
+    assert!(response.starts_with(b"HTTP/1.1 200 "));
+    assert!(response.ends_with(OUTPUT));
+    assert_eq!(
+        scheduler.receive().await.invocation.unwrap().payload,
+        b"body"
+    );
+    adapter.successful_exit(Duration::from_secs(2)).await;
+    adapter.log_containing("shutdown drained").await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn shutdown_bounds_response_transmission_to_a_stalled_reader() {
+    // Below the scheduler client's default 4 MiB decoding limit, but larger than
+    // loopback socket buffers: the gateway cannot finish writing to a non-reader.
+    let output = vec![b'x'; 4_000_000];
+    let mut scheduler = TestScheduler::with_reply(Ok(InvokeResponse {
+        result: Some(InvocationResult::Output(output)),
+    }))
+    .await;
+    let mut adapter =
+        Adapter::with_options(&scheduler.endpoint, "shutdown_grace_period_ms = 250").await;
+    let address = adapter.url.trim_start_matches("http://").to_owned();
+    let _non_reader = tokio::task::spawn_blocking(move || {
+        let mut stream = std::net::TcpStream::connect(address).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(3)))
+            .unwrap();
+        stream
+            .set_write_timeout(Some(Duration::from_secs(3)))
+            .unwrap();
+        stream
+            .write_all(b"POST /invoke HTTP/1.1\r\nHost: local\r\nContent-Length: 0\r\n\r\n")
+            .unwrap();
+        let mut headers = Vec::new();
+        while !headers.ends_with(b"\r\n\r\n") {
+            let mut byte = [0];
+            stream.read_exact(&mut byte).unwrap();
+            headers.push(byte[0]);
+            assert!(headers.len() < 4096);
+        }
+        assert!(headers.starts_with(b"HTTP/1.1 200 "));
+        stream
+    })
+    .await
+    .unwrap();
+    scheduler.receive().await;
+    adapter.signal("-TERM");
+    adapter.log_containing("shutdown started").await;
+    adapter.successful_exit(Duration::from_secs(2)).await;
+    adapter.log_containing("grace expired").await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn default_shutdown_grace_is_thirty_seconds() {
+    let mut scheduler = TestScheduler::with_delay(Duration::from_secs(60)).await;
+    let mut adapter =
+        Adapter::with_options(&scheduler.endpoint, "request_timeout_ms = 60000").await;
+    let url = format!("{}/invoke", adapter.url);
+    let request = tokio::spawn(async move { reqwest::Client::new().post(url).send().await });
+    scheduler.receive().await;
+    let start = std::time::Instant::now();
+    adapter.signal("-TERM");
+    adapter.log_containing("shutdown started").await;
+    adapter.successful_exit(Duration::from_secs(35)).await;
+    assert!((Duration::from_secs(29)..Duration::from_secs(35)).contains(&start.elapsed()));
+    adapter.log_containing("grace expired").await;
+    assert!(request.await.unwrap().is_err());
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_blocked_configuration_read_cannot_hold_up_process_exit() {
+    use std::os::unix::fs::OpenOptionsExt;
+
+    let scheduler = TestScheduler::start().await;
+    let mut adapter = Adapter::start(&scheduler.endpoint).await;
+    let path = adapter.config_path();
+    std::fs::remove_file(&path).unwrap();
+    assert!(
+        Command::new("mkfifo")
+            .arg(&path)
+            .status()
+            .unwrap()
+            .success()
+    );
+    // Opening the writer nonblocking succeeds only once the gateway has opened
+    // its reader. Keep the writer alive without sending EOF: read_to_string is
+    // now stuck in filesystem work that cancelling the async watcher cannot stop.
+    let _writer = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            match std::fs::OpenOptions::new()
+                .write(true)
+                .custom_flags(libc::O_NONBLOCK)
+                .open(&path)
+            {
+                Ok(writer) => break writer,
+                Err(cause) => assert_eq!(cause.raw_os_error(), Some(libc::ENXIO)),
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("gateway never opened replacement configuration");
+    adapter.signal("-TERM");
+    adapter.successful_exit(Duration::from_secs(2)).await;
+    adapter.log_containing("shutdown drained").await;
 }
 
 fn configuration(scheduler: &str, routes: &str, options: &str) -> String {
@@ -594,6 +949,7 @@ async fn failed_replacements_retain_the_last_snapshot_and_later_valid_changes_re
         original.replace("X-Old", "cOnTeNt-LeNgTh"),
         original.replace("max_body_bytes = 4", "max_body_bytes = 0"),
         original.replace("request_timeout_ms = 2000", "request_timeout_ms = 0"),
+        format!("shutdown_grace_period_ms = 0\n{original}"),
         original.replace(&original_scheduler.endpoint, "invalid scheduler endpoint"),
         configuration(&new_scheduler.endpoint, &ambiguous, "max_body_bytes = 8"),
         original.replace("127.0.0.1:0", "127.0.0.1:8081"),
