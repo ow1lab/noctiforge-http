@@ -139,13 +139,14 @@ async fn watch(path: PathBuf, initial_text: String, listen: SocketAddr, active: 
                 // Publish routes, channel, and limits with a single pointer swap.
                 // The stop/capture lock prevents any publication after shutdown.
                 active.current.store(Arc::new(snapshot));
-                eprintln!("configuration reloaded from {path:?}");
+                drop(stopping);
+                crate::diagnostics::log(format!("configuration reloaded from {path:?}"));
             }
             Err(cause) => {
                 let diagnostic = format!("{cause:#}");
-                eprintln!(
+                crate::diagnostics::log(format!(
                     "configuration reload failed for {path:?}: cause={diagnostic:?}; retaining last valid snapshot"
-                );
+                ));
             }
         }
     }

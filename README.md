@@ -162,8 +162,11 @@ completions without waiting for remaining task destructors. Already-running
 blocking validation or filesystem work cannot be interrupted and may be abandoned
 at process exit rather than prolonging runtime teardown. The bound is subject to
 normal OS scheduling, not a real-time guarantee. Both clean and forced shutdown
-exit successfully, with warnings on forced shutdown. Local cancellation does not
-guarantee remote scheduler/worker cancellation. Signal-handler setup failures
+exit successfully, with best-effort warnings on forced shutdown. Runtime diagnostics
+use a bounded, nonblocking queue: a slow stderr sink can cause messages to be
+dropped, and forced exit never waits for their delivery. A clean drain attempts to
+flush diagnostics only within the same shutdown deadline. Local cancellation does
+not guarantee remote scheduler/worker cancellation. Signal-handler setup failures
 are startup errors before readiness. See the
 [full shutdown contract](docs/http-adapter.md#shutdown-contract).
 

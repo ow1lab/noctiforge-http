@@ -123,12 +123,14 @@ struct Adapter {
     path: std::path::PathBuf,
     url: String,
     logs: mpsc::UnboundedReceiver<String>,
+    resume_logs: Option<std::sync::mpsc::Sender<()>>,
 }
 
 impl Drop for Adapter {
     fn drop(&mut self) {
         let _ = self.child.kill();
         let _ = self.child.wait();
+        self.resume_logs.take();
     }
 }
 
@@ -162,6 +164,16 @@ artifact = "{DIGEST}"
     }
 
     async fn with_filename(scheduler: &str, routes: &str, options: &str, filename: &str) -> Self {
+        Self::with_log_reader(scheduler, routes, options, filename, true).await
+    }
+
+    async fn with_log_reader(
+        scheduler: &str,
+        routes: &str,
+        options: &str,
+        filename: &str,
+        consume_logs: bool,
+    ) -> Self {
         let config = tempfile::tempdir().unwrap();
         let path = config.path().join(filename);
         std::fs::write(&path, configuration(scheduler, routes, options)).unwrap();
@@ -173,21 +185,28 @@ artifact = "{DIGEST}"
             .spawn()
             .unwrap();
         let (log_lines, logs) = mpsc::unbounded_channel();
+        let (resume_logs, resume) = std::sync::mpsc::channel::<()>();
         let mut adapter = Self {
             child,
             directory: config,
             path,
             url: String::new(),
             logs,
+            resume_logs: Some(resume_logs),
         };
         let stderr = adapter.child.stderr.take().unwrap();
         let (ready, readiness) = oneshot::channel();
         std::thread::spawn(move || {
             let mut lines = BufReader::new(stderr).lines();
             let _ = ready.send(lines.next().transpose());
+            if !consume_logs {
+                let _ = resume.recv();
+            }
             for line in lines {
                 let line = line.unwrap();
-                eprintln!("{line}");
+                if consume_logs {
+                    eprintln!("{line}");
+                }
                 let _ = log_lines.send(line);
             }
         });
@@ -342,7 +361,6 @@ async fn shutdown_grace_bounds_stalled_invocations_and_connections() {
         start.elapsed() >= Duration::from_millis(200),
         "grace was skipped"
     );
-    adapter.log_containing("grace expired").await;
     assert!(request.await.unwrap().is_err());
     assert!(
         scheduler.invocations.try_recv().is_err(),
@@ -368,7 +386,6 @@ async fn a_second_signal_forces_shutdown_without_waiting_for_grace() {
         assert!(adapter.child.try_wait().unwrap().is_none());
         adapter.signal(second);
         adapter.successful_exit(Duration::from_secs(2)).await;
-        adapter.log_containing("second signal").await;
         assert!(request.await.unwrap().is_err());
     }
 }
@@ -398,19 +415,16 @@ async fn shutdown_uses_current_grace_and_stops_configuration_reload() {
         start.elapsed() >= Duration::from_millis(600),
         "post-shutdown reload shortened grace"
     );
-    let mut expired = false;
     tokio::time::timeout(Duration::from_secs(2), async {
         while let Some(line) = adapter.logs.recv().await {
             assert!(
                 !line.contains("configuration reloaded"),
                 "reload published after shutdown: {line}"
             );
-            expired |= line.contains("grace expired");
         }
     })
     .await
     .expect("stderr reader did not finish");
-    assert!(expired);
     assert!(request.await.unwrap().is_err());
 }
 
@@ -533,10 +547,14 @@ async fn shutdown_bounds_response_transmission_to_a_stalled_reader() {
     .await
     .unwrap();
     scheduler.receive().await;
+    let start = std::time::Instant::now();
     adapter.signal("-TERM");
     adapter.log_containing("shutdown started").await;
     adapter.successful_exit(Duration::from_secs(2)).await;
-    adapter.log_containing("grace expired").await;
+    assert!(
+        start.elapsed() >= Duration::from_millis(200),
+        "response transmission was not drained"
+    );
 }
 
 #[cfg(unix)]
@@ -553,7 +571,6 @@ async fn default_shutdown_grace_is_thirty_seconds() {
     adapter.log_containing("shutdown started").await;
     adapter.successful_exit(Duration::from_secs(35)).await;
     assert!((Duration::from_secs(29)..Duration::from_secs(35)).contains(&start.elapsed()));
-    adapter.log_containing("grace expired").await;
     assert!(request.await.unwrap().is_err());
 }
 
@@ -594,6 +611,66 @@ async fn a_blocked_configuration_read_cannot_hold_up_process_exit() {
     adapter.signal("-TERM");
     adapter.successful_exit(Duration::from_secs(2)).await;
     adapter.log_containing("shutdown drained").await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn backpressured_stderr_cannot_prevent_bounded_shutdown() {
+    for grace in [250, 30000] {
+        let mut scheduler = TestScheduler::with_delay(Duration::from_secs(60)).await;
+        let mut adapter = Adapter::with_log_reader(
+            &scheduler.endpoint,
+            &route("POST", "/invoke", DIGEST.strip_prefix("sha256:").unwrap()),
+            &format!("shutdown_grace_period_ms = {grace}\nrequest_timeout_ms = 60000"),
+            "adapter.toml",
+            false,
+        )
+        .await;
+        // Leave stderr unread after readiness and generate substantially more
+        // route diagnostics than a pipe can hold. Client timeouts also bound
+        // the old implementation whose workers block in eprintln!.
+        let client = reqwest::Client::builder()
+            .timeout(Duration::from_secs(1))
+            .build()
+            .unwrap();
+        let url = format!("{}/{}", adapter.url, "x".repeat(6000));
+        let mut requests = tokio::task::JoinSet::new();
+        for _ in 0..128 {
+            let client = client.clone();
+            let url = url.clone();
+            requests.spawn(async move { client.get(url).send().await });
+        }
+        let mut responses = 0;
+        while let Some(result) = requests.join_next().await {
+            if result.unwrap().is_ok() {
+                responses += 1;
+            }
+        }
+        assert!(responses > 0, "gateway never handled a request");
+        let url = format!("{}/invoke", adapter.url);
+        let request = tokio::spawn(async move { reqwest::Client::new().post(url).send().await });
+        scheduler.receive().await;
+        adapter.signal("-TERM");
+        if grace == 30000 {
+            // No stderr event is available as a barrier. Observe the public TCP
+            // admission boundary before forcing the already-started shutdown.
+            tokio::time::timeout(Duration::from_secs(1), async {
+                while tokio::net::TcpStream::connect(adapter.url.trim_start_matches("http://"))
+                    .await
+                    .is_ok()
+                {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .expect("listener did not close");
+            adapter.signal("-INT");
+        }
+        adapter.successful_exit(Duration::from_secs(2)).await;
+        assert!(request.await.unwrap().is_err());
+        // Delivery cannot become an extra cleanup phase after process exit.
+        adapter.resume_logs.take();
+    }
 }
 
 fn configuration(scheduler: &str, routes: &str, options: &str) -> String {

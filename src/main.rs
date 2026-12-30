@@ -1,4 +1,5 @@
 mod config;
+mod diagnostics;
 mod forwarded_headers;
 mod live_config;
 mod routing;
@@ -33,6 +34,7 @@ struct Args {
 
 fn main() -> anyhow::Result<()> {
     let args = Args::parse();
+    diagnostics::init().context("starting diagnostics writer")?;
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()?;
@@ -51,7 +53,7 @@ async fn run(args: Args) -> anyhow::Result<()> {
         .await
         .context("binding HTTP listener")?;
     let mut connections = tokio::task::JoinSet::new();
-    eprintln!("listening on {}", listener.local_addr()?);
+    diagnostics::readiness(format!("listening on {}", listener.local_addr()?));
     let first_signal = loop {
         tokio::select! {
             biased;
@@ -90,7 +92,7 @@ async fn run(args: Args) -> anyhow::Result<()> {
                         }
                     };
                     if let Err(cause) = result {
-                        eprintln!("HTTP connection {peer}: {cause}");
+                        diagnostics::log(format!("HTTP connection {peer}: {cause}"));
                     }
                 });
             }
@@ -98,27 +100,30 @@ async fn run(args: Args) -> anyhow::Result<()> {
     };
     let deadline = active.stop();
     drop(listener);
-    eprintln!("shutdown started: {first_signal}; draining HTTP connections");
+    diagnostics::log(format!(
+        "shutdown started: {first_signal}; draining HTTP connections"
+    ));
     let mut drain = Box::pin(async {
         while connections.join_next().await.is_some() {}
         if let Err(cause) = (&mut reload).await {
-            eprintln!("configuration reload task: {cause}");
+            diagnostics::log(format!("configuration reload task: {cause}"));
+        }
+        diagnostics::log("shutdown drained: all HTTP connections completed".into());
+        if let Some(flushed) = diagnostics::flush() {
+            let _ = flushed.await;
         }
     });
     let forced = tokio::select! {
         biased;
         signal = signals.recv() => {
-            eprintln!("shutdown forced: second signal {}", signal?);
+            diagnostics::log(format!("shutdown forced: second signal {}", signal?));
             true
         }
         _ = tokio::time::sleep_until(deadline.into()) => {
-            eprintln!("shutdown grace expired; aborting HTTP connections");
+            diagnostics::log("shutdown grace expired; aborting HTTP connections".into());
             true
         }
-        _ = &mut drain => {
-            eprintln!("shutdown drained: all HTTP connections completed");
-            false
-        }
+        _ = &mut drain => false,
     };
     // Release the drain future's borrows before aborting and reaping owned tasks.
     drop(drain);
@@ -270,10 +275,10 @@ fn error(
     code: &'static str,
     cause: impl std::fmt::Debug,
 ) -> Response {
-    eprintln!(
+    diagnostics::log(format!(
         "invocation {id}: status={} error={code} cause={cause:?}",
         status.as_u16()
-    );
+    ));
     response(
         status,
         "application/json",

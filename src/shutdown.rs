@@ -31,38 +31,28 @@ impl Signals {
     }
 }
 
-#[cfg(not(unix))]
+#[cfg(windows)]
 pub struct Signals {
-    interrupt: std::pin::Pin<Box<dyn std::future::Future<Output = std::io::Result<()>> + Send>>,
-    pending: Option<std::io::Result<()>>,
+    interrupt: tokio::signal::windows::CtrlC,
 }
 
-#[cfg(not(unix))]
+#[cfg(windows)]
 impl Signals {
     pub async fn register() -> anyhow::Result<Self> {
-        use std::{future::poll_fn, task::Poll};
-        let mut interrupt = Box::pin(tokio::signal::ctrl_c());
-        // ctrl_c installs its OS handler on its first poll, not on construction.
-        let pending = poll_fn(|cx| {
-            Poll::Ready(match interrupt.as_mut().poll(cx) {
-                Poll::Ready(result) => Some(result),
-                Poll::Pending => None,
-            })
+        Ok(Self {
+            interrupt: tokio::signal::windows::ctrl_c().context("registering Ctrl-C")?,
         })
-        .await;
-        if let Some(Err(cause)) = &pending {
-            return Err(anyhow::anyhow!("registering Ctrl-C: {cause}"));
-        }
-        Ok(Self { interrupt, pending })
     }
 
     pub async fn recv(&mut self) -> anyhow::Result<&'static str> {
-        if let Some(result) = self.pending.take() {
-            result.context("receiving Ctrl-C")?;
-        } else {
-            (&mut self.interrupt).await.context("receiving Ctrl-C")?;
-        }
-        self.interrupt = Box::pin(tokio::signal::ctrl_c());
+        self.interrupt
+            .recv()
+            .await
+            .context("Ctrl-C stream closed")?;
         Ok("Ctrl-C")
     }
 }
+
+// Tokio's signal feature supports Unix and Windows only.
+#[cfg(not(any(unix, windows)))]
+compile_error!("shutdown signals require Unix or Windows");

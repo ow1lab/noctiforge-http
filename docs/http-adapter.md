@@ -33,7 +33,7 @@ A request is admitted only once it has entered the handler, not when its TCP con
 
 The single absolute grace deadline bounds the entire shutdown, including request draining, response transmission, cancellation/cleanup of local work, and runtime teardown. It is not a separate allowance for each phase. When the deadline expires, or a second shutdown signal arrives, force-close connections and cancel local tasks. A clean drain awaits all connection tasks and the cancelled reload watcher within that same bound. Forced shutdown requests task cancellation and reaps ready completions without waiting for remaining task destructors. Already-running blocking configuration validation or filesystem work cannot be interrupted and may be abandoned at process exit; it must not prolong runtime teardown beyond the deadline. This hard bound is subject to normal OS scheduling, not a real-time guarantee.
 
-Both a clean drain and a forced shutdown exit successfully; forced shutdown emits warnings. Cancelling a local scheduler-invocation future or closing its connection does not guarantee cancellation of remote scheduler/worker execution.
+Both a clean drain and a forced shutdown exit successfully; forced shutdown emits best-effort warnings. Runtime diagnostics use a bounded, nonblocking queue and may be dropped when stderr is backpressured. A clean drain attempts to flush diagnostics only within the same deadline; forced exit never waits for their delivery. Cancelling a local scheduler-invocation future or closing its connection does not guarantee cancellation of remote scheduler/worker execution.
 
 ## Invocation contract
 
