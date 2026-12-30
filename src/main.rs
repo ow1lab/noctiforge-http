@@ -1,11 +1,12 @@
 mod config;
 mod diagnostics;
 mod forwarded_headers;
+mod health;
 mod live_config;
 mod routing;
 mod shutdown;
 
-use std::{collections::HashMap, io, path::PathBuf, sync::Arc, time::Instant};
+use std::{collections::HashMap, io, path::PathBuf, process::ExitCode, sync::Arc, time::Instant};
 
 use anyhow::Context as _;
 use bytes::Bytes;
@@ -32,18 +33,46 @@ struct Args {
     config: PathBuf,
 }
 
-fn main() -> anyhow::Result<()> {
+fn main() -> ExitCode {
     let args = Args::parse();
-    diagnostics::init().context("starting diagnostics writer")?;
-    let runtime = tokio::runtime::Builder::new_multi_thread()
+    if diagnostics::init().is_err() {
+        return ExitCode::FAILURE;
+    }
+    let runtime = match tokio::runtime::Builder::new_multi_thread()
         .enable_all()
-        .build()?;
+        .build()
+    {
+        Ok(runtime) => runtime,
+        Err(_) => {
+            startup_failed();
+            return ExitCode::FAILURE;
+        }
+    };
     let result = runtime.block_on(run(args));
-    // Cooperative tasks have drained or been aborted. Dropping a runtime would
-    // still wait indefinitely for blocking reload validation/filesystem work;
-    // do not let that work extend the deadline or delay a forced shutdown.
+    if result.is_err() {
+        // Never allow anyhow's top-level Debug formatter to print configuration,
+        // file paths or an upstream error chain. Reporting remains best-effort.
+        startup_failed();
+        runtime.block_on(async {
+            if let Some(flushed) = diagnostics::flush() {
+                let _ = tokio::time::timeout(std::time::Duration::from_millis(100), flushed).await;
+            }
+        });
+    }
+    // Blocking validation and stalled diagnostics must not extend shutdown.
     runtime.shutdown_background();
-    result
+    if result.is_ok() {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::FAILURE
+    }
+}
+
+fn startup_failed() {
+    let mut record = diagnostics::Record::new("startup_failed");
+    record.level = "ERROR";
+    record.failure_category = Some("startup_failed");
+    diagnostics::startup(record);
 }
 
 async fn run(args: Args) -> anyhow::Result<()> {
@@ -52,21 +81,26 @@ async fn run(args: Args) -> anyhow::Result<()> {
     let listener = tokio::net::TcpListener::bind(active.snapshot().config.listen)
         .await
         .context("binding HTTP listener")?;
+    let health = health::HealthServer::bind(Arc::clone(&active)).await?;
     let mut connections = tokio::task::JoinSet::new();
-    diagnostics::readiness(format!("listening on {}", listener.local_addr()?));
-    let first_signal = loop {
+    active.mark_ready();
+    let mut started = diagnostics::Record::new("gateway_started");
+    started.invocation_listen = Some(listener.local_addr()?);
+    started.health_listen = Some(health.addr);
+    started.config_generation = Some(active.snapshot().generation);
+    diagnostics::startup(started);
+    let _first_signal = loop {
         tokio::select! {
             biased;
             signal = signals.recv() => break signal?,
             _ = connections.join_next(), if !connections.is_empty() => {},
             accepted = listener.accept() => {
-                let (stream, peer) = accepted.context("accepting HTTP connection")?;
+                let (stream, _) = accepted.context("accepting HTTP connection")?;
                 let active = Arc::clone(&active);
                 let mut stopped = active.subscribe_stop();
                 connections.spawn(async move {
                     let service = service_fn(move |request| {
                         // Admission and snapshot capture are atomic with stop and reload.
-                        // Rejected keep-alive/pipelined requests close the connection.
                         let snapshot = active.admit();
                         async move {
                             match snapshot {
@@ -78,7 +112,9 @@ async fn run(args: Args) -> anyhow::Result<()> {
                     let connection = http1::Builder::new()
                         .serve_connection(TokioIo::new(stream), service);
                     tokio::pin!(connection);
-                    let result = if *stopped.borrow_and_update() {
+                    // Connection errors are not invocation errors: Hyper cannot
+                    // attribute them to one request, and raw errors are unsafe.
+                    let _ = if *stopped.borrow_and_update() {
                         connection.as_mut().graceful_shutdown();
                         connection.await
                     } else {
@@ -91,24 +127,22 @@ async fn run(args: Args) -> anyhow::Result<()> {
                             result = &mut connection => result,
                         }
                     };
-                    if let Err(cause) = result {
-                        diagnostics::log(format!("HTTP connection {peer}: {cause}"));
-                    }
                 });
             }
         }
     };
     let deadline = active.stop();
     drop(listener);
-    diagnostics::log(format!(
-        "shutdown started: {first_signal}; draining HTTP connections"
-    ));
+    diagnostics::emit(diagnostics::Record::new("shutdown_started"));
     let mut drain = Box::pin(async {
         while connections.join_next().await.is_some() {}
-        if let Err(cause) = (&mut reload).await {
-            diagnostics::log(format!("configuration reload task: {cause}"));
+        if (&mut reload).await.is_err() {
+            let mut record = diagnostics::Record::new("reload_task_failed");
+            record.failure_category = Some("task_failed");
+            record.level = "ERROR";
+            diagnostics::emit(record);
         }
-        diagnostics::log("shutdown drained: all HTTP connections completed".into());
+        diagnostics::emit(diagnostics::Record::new("shutdown_drained"));
         if let Some(flushed) = diagnostics::flush() {
             let _ = flushed.await;
         }
@@ -116,44 +150,110 @@ async fn run(args: Args) -> anyhow::Result<()> {
     let forced = tokio::select! {
         biased;
         signal = signals.recv() => {
-            diagnostics::log(format!("shutdown forced: second signal {}", signal?));
+            let _ = signal?;
+            diagnostics::emit(diagnostics::Record::new("shutdown_forced"));
             true
         }
         _ = tokio::time::sleep_until(deadline.into()) => {
-            diagnostics::log("shutdown grace expired; aborting HTTP connections".into());
+            diagnostics::emit(diagnostics::Record::new("shutdown_grace_expired"));
             true
         }
         _ = &mut drain => false,
     };
-    // Release the drain future's borrows before aborting and reaping owned tasks.
     drop(drain);
     if forced {
         connections.abort_all();
         reload.abort();
-        // Aborted futures are reaped when ready; the runtime owns any remaining
-        // cancellation and may not wait beyond the same absolute deadline.
         while connections.try_join_next().is_some() {}
     }
+    // Aborts management work without a second drain budget.
+    drop(health);
     Ok(())
 }
 
-async fn handle(app: &Snapshot, request: Request) -> Response {
-    let id = Uuid::new_v4().to_string();
-    let now = Instant::now();
-    let deadline = now.checked_add(app.config.request_timeout).unwrap_or(now);
-    let mut response =
-        match tokio::time::timeout_at(deadline.into(), invoke(app, request, &id)).await {
-            Ok(response) => response,
-            Err(cause) => error(&id, StatusCode::GATEWAY_TIMEOUT, "gateway_timeout", cause),
+/// One best-effort terminal record for the handler's observation. Dropping this
+/// guard proves only loss of observation, never cancellation of remote work.
+struct Observation {
+    id: String,
+    generation: u64,
+    route_index: Option<usize>,
+    digest: Option<String>,
+    started: Instant,
+    outcome: &'static str,
+    status: Option<u16>,
+    category: Option<&'static str>,
+    grpc_code: Option<&'static str>,
+}
+
+impl Observation {
+    fn new(generation: u64) -> Self {
+        let observation = Self {
+            id: Uuid::new_v4().to_string(),
+            generation,
+            route_index: None,
+            digest: None,
+            started: Instant::now(),
+            outcome: "observation_abandoned",
+            status: None,
+            category: None,
+            grpc_code: None,
         };
+        diagnostics::emit(observation.record("invocation_started"));
+        observation
+    }
+
+    fn record(&self, event: &'static str) -> diagnostics::Record {
+        let mut record = diagnostics::Record::new(event);
+        record.operation = Some("http_invoke");
+        record.invocation_id = Some(self.id.clone());
+        record.config_generation = Some(self.generation);
+        record.route_index = self.route_index;
+        record.digest = self.digest.clone();
+        record
+    }
+}
+
+impl Drop for Observation {
+    fn drop(&mut self) {
+        let mut record = self.record("invocation_finished");
+        record.duration_ms = Some(self.started.elapsed().as_millis().min(u64::MAX as u128) as u64);
+        record.outcome = Some(self.outcome);
+        record.http_status = self.status;
+        record.failure_category = self.category;
+        record.grpc_code = self.grpc_code;
+        if self.category.is_some() {
+            record.level = "WARN";
+        }
+        diagnostics::emit(record);
+    }
+}
+
+async fn handle(app: &Snapshot, request: Request) -> Response {
+    let mut observation = Observation::new(app.generation);
+    let now = observation.started;
+    let deadline = now.checked_add(app.config.request_timeout).unwrap_or(now);
+    let mut response = match tokio::time::timeout_at(
+        deadline.into(),
+        invoke(app, request, &mut observation),
+    )
+    .await
+    {
+        Ok(response) => response,
+        Err(_) => error(
+            &mut observation,
+            StatusCode::GATEWAY_TIMEOUT,
+            "gateway_timeout",
+        ),
+    };
+    observation.status = Some(response.status().as_u16());
     response.headers_mut().insert(
         "x-invocation-id",
-        id.parse().expect("UUID is a valid header"),
+        observation.id.parse().expect("UUID is a valid header"),
     );
     response
 }
 
-async fn invoke(app: &Snapshot, request: Request, id: &str) -> Response {
+async fn invoke(app: &Snapshot, request: Request, observation: &mut Observation) -> Response {
     let path = request.uri().path();
     let selected = match app.config.routes.select(request.method(), path) {
         Ok(selected) => selected,
@@ -165,17 +265,11 @@ async fn invoke(app: &Snapshot, request: Request, id: &str) -> Response {
                     (StatusCode::METHOD_NOT_ALLOWED, "method_not_allowed")
                 }
             };
-            return error(
-                id,
-                status,
-                code,
-                format!(
-                    "route selection failed for {} {path:?}: {cause:?}",
-                    request.method()
-                ),
-            );
+            return error(observation, status, code);
         }
     };
+    observation.route_index = Some(selected.route_index);
+    observation.digest = Some(selected.artifact.to_owned());
     let mut values = HashMap::from([
         ("http.method".to_owned(), request.method().to_string()),
         ("http.path".to_owned(), path.to_owned()),
@@ -206,7 +300,7 @@ async fn invoke(app: &Snapshot, request: Request, id: &str) -> Response {
                     "request_header_fields_too_large",
                 ),
             };
-            return error(id, status, code, cause);
+            return error(observation, status, code);
         }
     }
     let body = match Limited::new(request.into_body(), app.config.max_body_bytes)
@@ -220,7 +314,7 @@ async fn invoke(app: &Snapshot, request: Request, id: &str) -> Response {
             } else {
                 (StatusCode::BAD_REQUEST, "bad_request")
             };
-            return error(id, status, code, cause);
+            return error(observation, status, code);
         }
     };
     let invocation = scheduler::InvokeRequest {
@@ -228,28 +322,37 @@ async fn invoke(app: &Snapshot, request: Request, id: &str) -> Response {
         invocation: Some(invocation::InvokeRequest {
             payload: body.to_vec(),
             context: Some(invocation::Context {
-                invocation_id: id.to_owned(),
+                invocation_id: observation.id.clone(),
                 values,
             }),
         }),
     };
+    diagnostics::emit(observation.record("dispatch_started"));
     match app.scheduler.clone().invoke(invocation).await {
         Ok(reply) => match reply.into_inner().result {
             Some(InvocationResult::Output(output)) => {
+                observation.outcome = "success";
                 response(StatusCode::OK, "application/octet-stream", output)
             }
-            Some(InvocationResult::Problem(problem)) => error(
-                id,
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "internal_error",
-                problem,
-            ),
-            None => error(
-                id,
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "internal_error",
-                "scheduler response missing result",
-            ),
+            Some(InvocationResult::Problem(_)) => {
+                let response = error(
+                    observation,
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "internal_error",
+                );
+                observation.outcome = "function_problem";
+                observation.category = Some("function_problem");
+                response
+            }
+            None => {
+                let response = error(
+                    observation,
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "internal_error",
+                );
+                observation.category = Some("missing_result");
+                response
+            }
         },
         Err(cause) => {
             let (status, code) = match cause.code() {
@@ -262,23 +365,42 @@ async fn invoke(app: &Snapshot, request: Request, id: &str) -> Response {
                 tonic::Code::DeadlineExceeded => (StatusCode::GATEWAY_TIMEOUT, "gateway_timeout"),
                 _ => (StatusCode::INTERNAL_SERVER_ERROR, "internal_error"),
             };
-            error(id, status, code, cause)
+            observation.grpc_code = Some(grpc_code(cause.code()));
+            error(observation, status, code)
         }
     }
 }
 
-// All application failures go through this helper: diagnostics stay in logs,
-// public JSON contains only the stable code, and handle() attaches the same ID.
-fn error(
-    id: &str,
-    status: StatusCode,
-    code: &'static str,
-    cause: impl std::fmt::Debug,
-) -> Response {
-    diagnostics::log(format!(
-        "invocation {id}: status={} error={code} cause={cause:?}",
-        status.as_u16()
-    ));
+fn grpc_code(code: tonic::Code) -> &'static str {
+    match code {
+        tonic::Code::Ok => "OK",
+        tonic::Code::Cancelled => "CANCELLED",
+        tonic::Code::Unknown => "UNKNOWN",
+        tonic::Code::InvalidArgument => "INVALID_ARGUMENT",
+        tonic::Code::DeadlineExceeded => "DEADLINE_EXCEEDED",
+        tonic::Code::NotFound => "NOT_FOUND",
+        tonic::Code::AlreadyExists => "ALREADY_EXISTS",
+        tonic::Code::PermissionDenied => "PERMISSION_DENIED",
+        tonic::Code::ResourceExhausted => "RESOURCE_EXHAUSTED",
+        tonic::Code::FailedPrecondition => "FAILED_PRECONDITION",
+        tonic::Code::Aborted => "ABORTED",
+        tonic::Code::OutOfRange => "OUT_OF_RANGE",
+        tonic::Code::Unimplemented => "UNIMPLEMENTED",
+        tonic::Code::Internal => "INTERNAL",
+        tonic::Code::Unavailable => "UNAVAILABLE",
+        tonic::Code::DataLoss => "DATA_LOSS",
+        tonic::Code::Unauthenticated => "UNAUTHENTICATED",
+    }
+}
+
+// Public errors remain stable; only static categories enter diagnostics.
+fn error(observation: &mut Observation, status: StatusCode, code: &'static str) -> Response {
+    observation.outcome = if status == StatusCode::GATEWAY_TIMEOUT {
+        "deadline"
+    } else {
+        "failure"
+    };
+    observation.category = Some(code);
     response(
         status,
         "application/json",
