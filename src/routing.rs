@@ -5,12 +5,16 @@ use http::Method;
 use percent_encoding::percent_decode_str;
 use serde::Deserialize;
 
+use crate::forwarded_headers::HeaderPolicy;
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct InvocationRoute {
     method: String,
     path: String,
     artifact: String,
+    #[serde(default)]
+    custom_allow_headers: Vec<String>,
 }
 
 pub struct InvocationRoutes(Vec<CompiledInvocationRoute>);
@@ -20,6 +24,7 @@ struct CompiledInvocationRoute {
     pattern: String,
     segments: Vec<Segment>,
     artifact: String,
+    header_policy: HeaderPolicy,
 }
 
 enum Segment {
@@ -29,6 +34,7 @@ enum Segment {
 
 pub struct SelectedInvocation<'a> {
     pub artifact: &'a str,
+    pub header_policy: &'a HeaderPolicy,
     pub captures: HashMap<String, String>,
 }
 
@@ -62,6 +68,7 @@ impl InvocationRoutes {
                 segments,
                 // Upstream artifact_core::Digest displays and parses bare, lowercase hex.
                 artifact: hex.to_ascii_lowercase(),
+                header_policy: HeaderPolicy::new(definition.custom_allow_headers)?,
             };
             for previous in &routes {
                 ensure!(
@@ -117,6 +124,7 @@ impl InvocationRoutes {
         }
         Ok(SelectedInvocation {
             artifact: &route.artifact,
+            header_policy: &route.header_policy,
             captures,
         })
     }

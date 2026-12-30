@@ -96,7 +96,9 @@ Each `[[routes]]` entry requires an explicit case-sensitive HTTP `method`, an
 absolute `path` pattern, and an `artifact` in `sha256:<64 hex digits>` form. Use the
 artifact's **manifest digest**, not its blob digest. The adapter sends the digest
 as bare lowercase hex, matching upstream's digest representation. Different
-methods may share a path.
+methods may share a path. Optional per-invocation-route `custom_allow_headers`
+adds exact request-header names to the safe defaults; see
+[header forwarding](#request-header-forwarding).
 
 ### Configuration reload
 
@@ -116,10 +118,10 @@ mv /path/to/adapter.toml.next /path/to/adapter.toml
 
 A changed file is parsed and its complete invocation route table, scheduler
 endpoint, and limits validated before activation. Valid routes, artifact digests,
-scheduler connection, and request limits are published as one immutable snapshot.
-New requests, including requests on existing keep-alive connections, use the new
-snapshot. An in-flight request retains its original route, digest, scheduler, and
-body/timeout budget until it finishes.
+scheduler connection, per-invocation-route header policies, and request limits
+are published as one immutable snapshot. New requests, including requests on existing keep-alive connections, use the new
+snapshot. An in-flight request retains its original route, digest, scheduler,
+body/timeout budget, and header policy until it finishes.
 
 Invalid TOML, ambiguous routes, invalid settings, and missing/unreadable files
 produce a private stderr diagnostic while the last valid snapshot keeps serving.
@@ -208,11 +210,77 @@ Nonoverlapping patterns may share capture positions.
   raw (without `?`), preserving repeated keys and encoding; absent queries yield
   an empty string. Each named capture becomes a string value `http.path.<name>`;
   for example, `/users/caf%C3%A9` supplies `http.path.id = "café"` for the pattern
-  above, while `http.path` retains the raw encoded path. Arbitrary headers,
-  cookies, caller IDs, and identity are not forwarded.
+  above, while `http.path` retains the raw encoded path. Optional `http.headers`
+  supplies only allowlisted request metadata as described below.
 - Successful output bytes are returned unchanged with HTTP 200,
   `Content-Type: application/octet-stream`, and `X-Invocation-Id`. Adapter errors
   also carry that header and a minimal JSON error; internal diagnostics are logged.
+
+### Request-header forwarding
+
+Every invocation route forwards `content-type`, `accept`, `accept-language`,
+`content-language`, and `content-encoding` when present. Add exact names for one
+invocation route (not globally) with an optional array:
+
+```toml
+[[routes]]
+method = "POST"
+path = "/invoke"
+artifact = "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+custom_allow_headers = ["X-Client-Format", "x-client-language"]
+```
+
+An omitted or empty array adds nothing; custom names never replace defaults.
+Names are validated as HTTP header names, normalized to lowercase, and
+case-insensitively deduplicated, including overlap with defaults. Wildcards and
+malformed names reject startup/reload. Header policies follow atomic reload and
+per-request snapshot behavior, including retention of the last valid policy.
+
+`invocation.context.values["http.headers"]` is an optional **string containing
+compact JSON**, whose decoded object maps lowercase names to arrays of unchanged
+text values, for example:
+
+```json
+{"accept":["application/json, text/plain","text/example"],"content-type":["application/json; charset=utf-8"],"x-client-format":["{\"format\":1}"]}
+```
+
+Repeated values retain their received order. Values are not comma-joined, split,
+deduplicated, parsed as JSON, or interpreted. Only normal JSON escaping is
+applied. The key is omitted when no eligible values remain (no empty object or
+arrays). The generic context schema is unchanged and its values remain strings;
+older consumers can ignore this extension. The exact key has no version suffix;
+future incompatible shapes need an explicit compatibility decision.
+
+Credentials, cookies, API keys, caller identity/proxy headers, request IDs,
+tracing/baggage, and conditional/range fields are excluded by default. Deliberate
+route-scoped exact-name opt-in (e.g. `custom_allow_headers = ["authorization"]`)
+exposes potentially sensitive, **untrusted** metadata to that function, never
+verified identity or authentication. Caller IDs cannot replace the generated
+invocation ID. Protect configuration and restrict additions to what each function
+needs.
+
+Transport/framing names are prohibited even in custom configuration:
+`connection`, `keep-alive`, `proxy-connection`, `proxy-authenticate`,
+`proxy-authorization`, `te`, `trailer`, `transfer-encoding`, `upgrade`, and
+`content-length`. Configuring any of them rejects the entire configuration.
+Every field nominated by any repeated/comma-separated `Connection` option is
+also excluded case-insensitively, overriding both default and custom allowlists.
+Excluded headers are not copied into payload or gRPC transport metadata; gRPC
+supplies its own independent transport fields.
+
+Default and custom values share an inclusive **16 values per header** limit and
+an inclusive **8,192 UTF-8-byte** budget for the complete deterministic compact
+JSON string (including punctuation/escaping, excluding the context key and outer
+protocol). Only eligible values are validated/counted. Excluded non-text or large
+values do not trigger forwarding failures; server parser limits still apply.
+Invalid UTF-8 in a forwarded value returns 400 `bad_request`; exceeding either
+limit returns 431 `request_header_fields_too_large`, without scheduler dispatch
+or truncation. These errors retain the generated `X-Invocation-Id` and minimal
+JSON body, and adapter validation logs never contain header values.
+
+Body bytes and existing HTTP context remain unchanged: `content-encoding` does
+not decompress the body, and `accept` does not implement response negotiation.
+See the [full extension contract](docs/http-adapter.md#optional-request-header-extension).
 
 ### Errors and correlation
 
@@ -223,11 +291,12 @@ error body. As required by HTTP, HEAD responses carry headers but no body.
 
 | Cause | HTTP status | Public error code |
 | --- | --- | --- |
-| Malformed path encoding, invalid capture UTF-8, or malformed request body | 400 | `bad_request` |
+| Malformed path encoding, invalid capture/forwarded-header UTF-8, or malformed request body | 400 | `bad_request` |
 | No matching invocation route path | 404 | `not_found` |
 | No configured method for a matching path | 405 | `method_not_allowed` |
 | Body exceeds `max_body_bytes` | 413 | `payload_too_large` |
 | Scheduler/worker gRPC `ResourceExhausted` | 429 | `resource_exhausted` |
+| Forwarded headers exceed 16 values per name or 8,192 serialized bytes | 431 | `request_header_fields_too_large` |
 | Unreachable scheduler or gRPC `Unavailable` | 503 | `service_unavailable` |
 | Handler exceeds `request_timeout_ms`, or upstream gRPC `DeadlineExceeded` | 504 | `gateway_timeout` |
 | Function `Problem`, missing result, or any other gRPC failure | 500 | `internal_error` |
@@ -249,7 +318,7 @@ Caller identity headers are not trusted, and a caller-supplied invocation ID is
 ignored.
 Routing failure logs include the request method and raw path, but not the query.
 All application errors use the same response/logging helper, including routing,
-body-limit, and timeout failures.
+body-limit, header-validation, and timeout failures.
 
 **Security:** Anyone who can reach the HTTP listener can invoke configured routes.
 Authentication, TLS termination, rate limiting, and CORS are not built in. Use a
@@ -257,8 +326,8 @@ reverse proxy where those protections are needed. Never expose the scheduler's
 unauthenticated gRPC listener publicly. See the [public-boundary ADR](docs/adr/0001-public-http-boundary.md).
 
 This implements invocation routing, safe correlated errors, configurable request
-limits, atomic configuration reload, and locked Nix packaging from the
-[adapter design](docs/http-adapter.md).
+limits, safe request-header forwarding, atomic configuration reload, and locked
+Nix packaging from the [adapter design](docs/http-adapter.md).
 
 ## Tests
 
@@ -297,4 +366,8 @@ requires local port 8080 to be available. The default-timeout test uses real
 wall-clock time (about 32 seconds) to verify the 30-second default and a raised
 budget concurrently. Reload tests atomically replace temporary TOML, switch
 schedulers and limits, retain in-flight calls, and recover after invalid, missing,
-and unreadable replacements without restarting the CLI.
+and unreadable replacements without restarting the CLI. Header contract tests
+include raw HTTP for non-UTF-8 values, Connection filtering, sensitive-header
+exclusion/explicit route opt-in, exact serialized-byte/repetition boundaries,
+and reload policy isolation. This proves HTTP-to-scheduler behavior, not
+worker/guest end-to-end execution.
