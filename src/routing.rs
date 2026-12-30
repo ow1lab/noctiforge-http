@@ -20,6 +20,7 @@ pub struct InvocationRoute {
 pub struct InvocationRoutes(Vec<CompiledInvocationRoute>);
 
 struct CompiledInvocationRoute {
+    route_index: usize,
     method: Method,
     pattern: String,
     segments: Vec<Segment>,
@@ -33,6 +34,7 @@ enum Segment {
 }
 
 pub struct SelectedInvocation<'a> {
+    pub route_index: usize,
     pub artifact: &'a str,
     pub header_policy: &'a HeaderPolicy,
     pub captures: HashMap<String, String>,
@@ -48,7 +50,7 @@ pub enum RouteError {
 impl InvocationRoutes {
     pub fn new(definitions: Vec<InvocationRoute>) -> anyhow::Result<Self> {
         let mut routes = Vec::new();
-        for definition in definitions {
+        for (route_index, definition) in definitions.into_iter().enumerate() {
             let method = Method::from_bytes(definition.method.as_bytes())
                 .context("invalid invocation route method")?;
             let segments = parse_pattern(&definition.path).with_context(|| {
@@ -63,6 +65,7 @@ impl InvocationRoutes {
                 "artifact must use sha256:<64 hex digits>"
             );
             let compiled = CompiledInvocationRoute {
+                route_index,
                 method,
                 pattern: definition.path,
                 segments,
@@ -123,6 +126,7 @@ impl InvocationRoutes {
             }
         }
         Ok(SelectedInvocation {
+            route_index: route.route_index,
             artifact: &route.artifact,
             header_policy: &route.header_policy,
             captures,
@@ -228,4 +232,46 @@ fn valid_percent_encoding(path: &str) -> bool {
         }
     }
     true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn selected_invocation_route_retains_original_file_index() {
+        let definition = |path: &str| InvocationRoute {
+            method: "GET".into(),
+            path: path.into(),
+            artifact: format!("sha256:{}", "a".repeat(64)),
+            custom_allow_headers: vec![],
+        };
+        let routes = InvocationRoutes::new(vec![
+            definition("/users/{id}"),
+            definition("/unrelated"),
+            definition("/users/me"),
+        ])
+        .unwrap();
+        assert_eq!(
+            routes
+                .select(&Method::GET, "/users/42")
+                .unwrap()
+                .route_index,
+            0
+        );
+        assert_eq!(
+            routes
+                .select(&Method::GET, "/unrelated")
+                .unwrap()
+                .route_index,
+            1
+        );
+        assert_eq!(
+            routes
+                .select(&Method::GET, "/users/me")
+                .unwrap()
+                .route_index,
+            2
+        );
+    }
 }

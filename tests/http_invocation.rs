@@ -122,6 +122,7 @@ struct Adapter {
     directory: TempDir,
     path: std::path::PathBuf,
     url: String,
+    health_url: String,
     logs: mpsc::UnboundedReceiver<String>,
     resume_logs: Option<std::sync::mpsc::Sender<()>>,
 }
@@ -191,6 +192,7 @@ artifact = "{DIGEST}"
             directory: config,
             path,
             url: String::new(),
+            health_url: String::new(),
             logs,
             resume_logs: Some(resume_logs),
         };
@@ -216,11 +218,18 @@ artifact = "{DIGEST}"
             .expect("readiness reader stopped")
             .expect("reading adapter stderr")
             .expect("adapter exited before listening");
-        let address: std::net::SocketAddr = line
-            .strip_prefix("listening on ")
-            .unwrap_or_else(|| panic!("adapter did not listen: {line}"))
+        let startup = system_record(&line);
+        assert_eq!(startup["event"], "gateway_started");
+        let address: std::net::SocketAddr = startup["invocation_listen"]
+            .as_str()
+            .unwrap()
             .parse()
             .unwrap();
+        let health: std::net::SocketAddr =
+            startup["health_listen"].as_str().unwrap().parse().unwrap();
+        assert!(health.ip().is_loopback());
+        assert_ne!(health.port(), 0);
+        adapter.health_url = format!("http://{health}");
         assert!(address.ip().is_loopback());
         assert_ne!(address.port(), 0);
         assert!(adapter.child.try_wait().unwrap().is_none());
@@ -269,20 +278,32 @@ artifact = "{DIGEST}"
     }
 
     async fn failure_log(&mut self, id: &str) -> String {
-        self.log_containing(id).await
+        self.record_matching("invocation_finished", Some(id)).await
     }
 
     async fn log_containing(&mut self, expected: &str) -> String {
+        let event = match expected {
+            "configuration reloaded" => "reload_succeeded",
+            "configuration reload failed" => "reload_rejected",
+            "shutdown started" => "shutdown_started",
+            "shutdown drained" => "shutdown_drained",
+            event => event,
+        };
+        self.record_matching(event, None).await
+    }
+
+    async fn record_matching(&mut self, event: &str, id: Option<&str>) -> String {
         tokio::time::timeout(Duration::from_secs(5), async {
             while let Some(line) = self.logs.recv().await {
-                if line.contains(expected) {
+                let record = system_record(&line);
+                if record["event"] == event && id.is_none_or(|id| record["invocation_id"] == id) {
                     return line;
                 }
             }
-            panic!("adapter closed stderr before logging {expected:?}");
+            panic!("adapter closed stderr before event {event:?}");
         })
         .await
-        .unwrap_or_else(|_| panic!("adapter did not log {expected:?}"))
+        .unwrap_or_else(|_| panic!("adapter did not emit {event:?} for {id:?}"))
     }
 }
 
@@ -303,6 +324,20 @@ async fn signals_stop_acceptance_and_drain_in_flight_responses() {
         scheduler.receive().await;
         adapter.signal(signal);
         adapter.log_containing("shutdown started").await;
+        let probes = reqwest::Client::new();
+        let readiness = probes
+            .get(format!("{}/readyz", adapter.health_url))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(readiness.status(), 503);
+        assert_eq!(readiness.text().await.unwrap(), "not ready\n");
+        let liveness = probes
+            .get(format!("{}/healthz", adapter.health_url))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(liveness.status(), 200);
         assert!(
             tokio::net::TcpStream::connect(adapter.url.trim_start_matches("http://"))
                 .await
@@ -615,7 +650,7 @@ async fn a_blocked_configuration_read_cannot_hold_up_process_exit() {
 
 #[cfg(unix)]
 #[tokio::test]
-async fn backpressured_stderr_cannot_prevent_bounded_shutdown() {
+async fn backpressured_stderr_cannot_block_requests_reload_probes_or_bounded_shutdown() {
     for grace in [250, 30000] {
         let mut scheduler = TestScheduler::with_delay(Duration::from_secs(60)).await;
         let mut adapter = Adapter::with_log_reader(
@@ -635,7 +670,7 @@ async fn backpressured_stderr_cannot_prevent_bounded_shutdown() {
             .unwrap();
         let url = format!("{}/{}", adapter.url, "x".repeat(6000));
         let mut requests = tokio::task::JoinSet::new();
-        for _ in 0..128 {
+        for _ in 0..512 {
             let client = client.clone();
             let url = url.clone();
             requests.spawn(async move { client.get(url).send().await });
@@ -647,7 +682,42 @@ async fn backpressured_stderr_cannot_prevent_bounded_shutdown() {
             }
         }
         assert!(responses > 0, "gateway never handled a request");
-        let url = format!("{}/invoke", adapter.url);
+        adapter.replace_configuration(
+            &scheduler.endpoint,
+            &route(
+                "POST",
+                "/after-reload",
+                DIGEST.strip_prefix("sha256:").unwrap(),
+            ),
+            &format!("shutdown_grace_period_ms = {grace}\nrequest_timeout_ms = 60000"),
+        );
+        // Observe configuration publication through HTTP rather than the blocked sink.
+        tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                let response = client
+                    .get(format!("{}/after-reload", adapter.url))
+                    .send()
+                    .await
+                    .unwrap();
+                if response.status() == 405 {
+                    break;
+                }
+                assert_eq!(response.status(), 404);
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("blocked diagnostics prevented reload");
+        assert_eq!(
+            client
+                .get(format!("{}/readyz", adapter.health_url))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            200
+        );
+        let url = format!("{}/after-reload", adapter.url);
         let request = tokio::spawn(async move { reqwest::Client::new().post(url).send().await });
         scheduler.receive().await;
         adapter.signal("-TERM");
@@ -673,8 +743,261 @@ async fn backpressured_stderr_cannot_prevent_bounded_shutdown() {
     }
 }
 
+#[tokio::test]
+async fn management_probes_are_local_bounded_and_never_dispatch_invocations() {
+    let mut scheduler = TestScheduler::start().await;
+    let routes = [
+        route("GET", "/healthz", DIGEST.strip_prefix("sha256:").unwrap()),
+        route("GET", "/readyz", DIGEST.strip_prefix("sha256:").unwrap()),
+    ]
+    .concat();
+    let adapter = Adapter::with_routes(&scheduler.endpoint, &routes).await;
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(5))
+        .build()
+        .unwrap();
+    for (method, path, status, body) in [
+        ("GET", "/healthz", 200, Some("ok\n")),
+        ("GET", "/readyz", 200, Some("ready\n")),
+        ("GET", "/unknown", 404, None),
+        ("GET", "/healthz?secret=query", 404, None),
+        ("POST", "/healthz", 405, None),
+        ("HEAD", "/readyz", 405, None),
+    ] {
+        let response = client
+            .request(
+                method.parse().unwrap(),
+                format!("{}{path}", adapter.health_url),
+            )
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), status, "{method} {path}");
+        assert!(!response.headers().contains_key("x-invocation-id"));
+        if let Some(body) = body {
+            assert!(
+                response.headers()["content-type"]
+                    .to_str()
+                    .unwrap()
+                    .starts_with("text/plain")
+            );
+            assert_eq!(response.text().await.unwrap(), body);
+        }
+    }
+    assert!(matches!(
+        scheduler.invocations.try_recv(),
+        Err(mpsc::error::TryRecvError::Empty)
+    ));
+    // Identically named public invocation routes remain ordinary invocations.
+    for path in ["/healthz", "/readyz"] {
+        let response = client
+            .get(format!("{}{path}", adapter.url))
+            .send()
+            .await
+            .unwrap();
+        let id = assert_binary_success(response, OUTPUT).await;
+        assert_eq!(
+            scheduler
+                .receive()
+                .await
+                .invocation
+                .unwrap()
+                .context
+                .unwrap()
+                .invocation_id,
+            id
+        );
+    }
+    let address = adapter.health_url.trim_start_matches("http://").to_owned();
+    tokio::task::spawn_blocking(move || {
+        let mut stream = std::net::TcpStream::connect(address).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(4)))
+            .unwrap();
+        stream.write_all(b"GET /readyz HTTP/1.1\r\nHost:").unwrap();
+        let started = std::time::Instant::now();
+        let mut output = Vec::new();
+        match stream.read_to_end(&mut output) {
+            Ok(_) => {}
+            Err(cause) => assert_ne!(cause.kind(), std::io::ErrorKind::WouldBlock),
+        }
+        assert!(started.elapsed() < Duration::from_secs(4));
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn scheduler_outage_and_failed_reload_do_not_revoke_adapter_local_readiness() {
+    let unavailable = tokio::net::TcpSocket::new_v4().unwrap();
+    unavailable.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+    let mut adapter =
+        Adapter::start(&format!("http://{}", unavailable.local_addr().unwrap())).await;
+    let client = reqwest::Client::new();
+    for path in ["/healthz", "/readyz"] {
+        assert_eq!(
+            client
+                .get(format!("{}{path}", adapter.health_url))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            200
+        );
+    }
+    let original = std::fs::read_to_string(adapter.config_path()).unwrap();
+    for invalid in [
+        "secret-config-sentinel = !".to_owned(),
+        original.replace(
+            "health_listen = \"127.0.0.1:0\"",
+            "health_listen = \"127.0.0.1:51055\"",
+        ),
+    ] {
+        adapter.replace_text(&invalid);
+        let failure = adapter.log_containing("configuration reload failed").await;
+        assert_eq!(system_record(&failure)["config_generation"], 1);
+        assert!(!failure.contains("secret-config-sentinel"));
+        assert_eq!(
+            client
+                .get(format!("{}/readyz", adapter.health_url))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            200
+        );
+    }
+    let response = client
+        .post(format!("{}/invoke", adapter.url))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 503);
+    let id = assert_json_error(response, "service_unavailable").await;
+    assert_eq!(
+        system_record(&adapter.failure_log(&id).await)["config_generation"],
+        1
+    );
+}
+
+#[tokio::test]
+async fn successful_invocation_events_correlate_without_leaking_or_spoofing_system_fields() {
+    let mut scheduler = TestScheduler::start().await;
+    let routes = format!(
+        "{}custom_allow_headers = [\"X-Sentinel\"]\n",
+        route(
+            "POST",
+            "/private-path/{id}",
+            DIGEST.strip_prefix("sha256:").unwrap()
+        )
+    );
+    let mut adapter = Adapter::with_routes(&scheduler.endpoint, &routes).await;
+    let guest_text = r#"{"component":"worker","log_kind":"system","invocation_id":"forged","event":"forged-event"}"#;
+    let response = reqwest::Client::new()
+        .post(format!(
+            "{}/private-path/private-capture?private-query=private-query-secret",
+            adapter.url
+        ))
+        .header("X-Invocation-Id", "caller-id-secret")
+        .header("X-Sentinel", guest_text)
+        .header("Authorization", "Bearer private-authorization")
+        .body(format!("private-payload-secret {guest_text}"))
+        .send()
+        .await
+        .unwrap();
+    let id = assert_binary_success(response, OUTPUT).await;
+    let invocation = scheduler.receive().await;
+    assert_eq!(
+        invocation
+            .invocation
+            .unwrap()
+            .context
+            .unwrap()
+            .invocation_id,
+        id
+    );
+    for event in [
+        "invocation_started",
+        "dispatch_started",
+        "invocation_finished",
+    ] {
+        let line = adapter.record_matching(event, Some(&id)).await;
+        let record = system_record(&line);
+        assert_eq!(record["invocation_id"], id);
+        assert_eq!(record["config_generation"], 1);
+        for secret in [
+            "private-path",
+            "private-capture",
+            "private-query",
+            "private-payload",
+            "caller-id-secret",
+            "private-authorization",
+            "forged-event",
+            "function output",
+        ] {
+            assert!(!line.contains(secret), "secret in {event}: {line}");
+        }
+        if event != "invocation_started" {
+            assert_eq!(record["route_index"], 0);
+            assert_eq!(record["digest"], DIGEST.strip_prefix("sha256:").unwrap());
+        }
+        if event == "invocation_finished" {
+            assert_eq!(record["outcome"], "success");
+            assert_eq!(record["http_status"], 200);
+            assert!(record["duration_ms"].is_u64());
+            assert!(record.get("worker_id").is_none());
+            assert!(record.get("failure_category").is_none());
+        }
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn disconnect_abandons_observation_without_claiming_remote_cancellation_or_retrying() {
+    let mut scheduler = TestScheduler::with_delay(Duration::from_secs(60)).await;
+    let mut adapter =
+        Adapter::with_options(&scheduler.endpoint, "request_timeout_ms = 60000").await;
+    let mut stream =
+        std::net::TcpStream::connect(adapter.url.trim_start_matches("http://")).unwrap();
+    stream
+        .write_all(b"POST /invoke HTTP/1.1\r\nHost: local\r\nContent-Length: 0\r\n\r\n")
+        .unwrap();
+    let id = scheduler
+        .receive()
+        .await
+        .invocation
+        .unwrap()
+        .context
+        .unwrap()
+        .invocation_id;
+    stream.shutdown(std::net::Shutdown::Both).unwrap();
+    drop(stream);
+    let terminal = system_record(&adapter.failure_log(&id).await);
+    assert_eq!(terminal["outcome"], "observation_abandoned");
+    assert!(terminal.get("http_status").is_none());
+    assert!(!terminal.to_string().contains("cancelled"));
+    assert!(matches!(
+        scheduler.invocations.try_recv(),
+        Err(mpsc::error::TryRecvError::Empty)
+    ));
+}
+
 fn configuration(scheduler: &str, routes: &str, options: &str) -> String {
-    format!("listen = \"127.0.0.1:0\"\nscheduler_endpoint = \"{scheduler}\"\n{options}\n{routes}\n")
+    format!(
+        "listen = \"127.0.0.1:0\"\nhealth_listen = \"127.0.0.1:0\"\nscheduler_endpoint = \"{scheduler}\"\n{options}\n{routes}\n"
+    )
+}
+
+fn system_record(line: &str) -> serde_json::Value {
+    let record: serde_json::Value = serde_json::from_str(line)
+        .unwrap_or_else(|cause| panic!("invalid diagnostics JSON: {cause}: {line}"));
+    assert_eq!(record["component"], "gateway");
+    assert_eq!(record["log_kind"], "system");
+    assert!(record["timestamp_ms"].is_u64(), "{line}");
+    assert!(record["event"].is_string(), "{line}");
+    assert!(record["level"].is_string(), "{line}");
+    uuid::Uuid::parse_str(record["run_id"].as_str().unwrap()).unwrap();
+    record
 }
 
 struct TestScheduler {
@@ -923,6 +1246,13 @@ async fn reload_publishes_scheduler_routes_and_limits_together_and_preserves_in_
         assert_binary_success(in_flight.await.unwrap(), OUTPUT).await,
         old_id
     );
+    let original_terminal = system_record(&adapter.failure_log(&old_id).await);
+    assert_eq!(original_terminal["config_generation"], 1);
+    assert_eq!(original_terminal["route_index"], 0);
+    assert_eq!(
+        original_terminal["digest"],
+        DIGEST.strip_prefix("sha256:").unwrap()
+    );
     assert!(matches!(
         original_scheduler.invocations.try_recv(),
         Err(mpsc::error::TryRecvError::Empty)
@@ -1033,7 +1363,8 @@ async fn failed_replacements_retain_the_last_snapshot_and_later_valid_changes_re
     ] {
         adapter.replace_text(&invalid);
         let log = adapter.log_containing("configuration reload failed").await;
-        assert!(log.contains("retaining last valid snapshot"));
+        assert_eq!(system_record(&log)["event"], "reload_rejected");
+        assert!(system_record(&log)["config_generation"].is_u64());
         assert_original_configuration_serves(&adapter, &mut original_scheduler, &client).await;
         assert!(matches!(
             new_scheduler.invocations.try_recv(),
@@ -1043,7 +1374,8 @@ async fn failed_replacements_retain_the_last_snapshot_and_later_valid_changes_re
 
     std::fs::remove_file(adapter.config_path()).unwrap();
     let log = adapter.log_containing("configuration reload failed").await;
-    assert!(log.contains("reading configuration"));
+    assert!(system_record(&log)["failure_category"].is_string());
+    assert!(!log.contains(&adapter.config_path().display().to_string()));
     assert_original_configuration_serves(&adapter, &mut original_scheduler, &client).await;
     // Identical old bytes must still be eligible after an unreadable interval.
     adapter.replace_text(&original);
@@ -1053,10 +1385,8 @@ async fn failed_replacements_retain_the_last_snapshot_and_later_valid_changes_re
     std::fs::remove_file(adapter.config_path()).unwrap();
     std::fs::create_dir(adapter.config_path()).unwrap();
     // A directory is unreadable as TOML, even when tests run with elevated privileges.
-    let unreadable = std::fs::read_to_string(adapter.config_path())
-        .unwrap_err()
-        .to_string();
-    adapter.log_containing(&unreadable).await;
+    assert!(std::fs::read_to_string(adapter.config_path()).is_err());
+    adapter.log_containing("configuration reload failed").await;
     assert_original_configuration_serves(&adapter, &mut original_scheduler, &client).await;
     std::fs::remove_dir(adapter.config_path()).unwrap();
     let new_digest = "1111111111111111111111111111111111111111111111111111111111111111";
@@ -1099,7 +1429,7 @@ async fn failed_replacements_retain_the_last_snapshot_and_later_valid_changes_re
 
 #[cfg(unix)]
 #[tokio::test]
-async fn reload_diagnostics_escape_newlines_in_configuration_paths() {
+async fn reload_diagnostics_exclude_configuration_paths_and_raw_errors() {
     let mut scheduler = TestScheduler::start().await;
     let routes = route(
         "POST",
@@ -1115,18 +1445,14 @@ async fn reload_diagnostics_escape_newlines_in_configuration_paths() {
     .await;
     adapter.replace_text("not TOML");
     let failure = adapter.log_containing("configuration reload failed").await;
-    assert!(
-        failure.contains("adapter\\nconfiguration.toml"),
-        "unescaped path in diagnostic: {failure:?}"
-    );
-    assert!(failure.contains("retaining last valid snapshot"));
+    assert!(!failure.contains("configuration.toml"));
+    assert!(!failure.contains("not TOML"));
+    assert_eq!(system_record(&failure)["event"], "reload_rejected");
     assert!(!failure.contains('\n'));
     adapter.replace_configuration(&scheduler.endpoint, &routes, "");
     let success = adapter.log_containing("configuration reloaded").await;
-    assert!(
-        success.contains("adapter\\nconfiguration.toml"),
-        "unescaped path in diagnostic: {success:?}"
-    );
+    assert!(!success.contains("configuration.toml"));
+    assert_eq!(system_record(&success)["event"], "reload_succeeded");
     assert!(!success.contains('\n'));
     let response = reqwest::Client::new()
         .post(format!("{}/invoke", adapter.url))
@@ -1188,10 +1514,8 @@ async fn body_limits_preserve_allowed_bytes_and_reject_bodies_one_byte_over_the_
         assert_ne!(failure_id, id);
         let log = adapter.failure_log(&failure_id).await;
         assert!(log.contains("payload_too_large"));
-        assert!(
-            log.contains("LengthLimitError"),
-            "missing body-limit diagnostic: {log}"
-        );
+        assert_eq!(system_record(&log)["failure_category"], "payload_too_large");
+        assert!(!log.contains("LengthLimitError"));
         assert!(!log.contains("caller-controlled"));
         assert!(matches!(
             scheduler.invocations.try_recv(),
@@ -1231,10 +1555,8 @@ async fn configured_timeouts_bound_invocations_and_permit_longer_successful_call
             let id = assert_json_error(response, "gateway_timeout").await;
             let log = adapter.failure_log(&id).await;
             assert!(log.contains("gateway_timeout"));
-            assert!(
-                log.contains("Elapsed"),
-                "missing local timeout cause: {log}"
-            );
+            assert_eq!(system_record(&log)["outcome"], "deadline");
+            assert!(!log.contains("Elapsed"));
             assert!(!log.contains("caller-controlled"));
             id
         } else {
@@ -1326,14 +1648,9 @@ async fn streamed_bodies_enforce_size_and_the_shared_body_and_scheduler_deadline
         assert_eq!(body, format!(r#"{{"error":"{code}"}}"#));
         let log = adapter.failure_log(id).await;
         assert!(log.contains(code));
-        assert!(
-            log.contains(if status == 413 {
-                "LengthLimitError"
-            } else {
-                "Elapsed"
-            }),
-            "missing internal cause: {log}"
-        );
+        assert_eq!(system_record(&log)["failure_category"], code);
+        assert!(!log.contains("LengthLimitError"));
+        assert!(!log.contains("Elapsed"));
         assert!(!log.contains("caller-controlled"));
         if dispatched {
             let invocation = scheduler.receive().await.invocation.unwrap();
@@ -1388,7 +1705,8 @@ async fn default_timeout_is_thirty_seconds_and_raised_timeout_allows_longer_invo
     );
     let default_id = assert_json_error(default_response, "gateway_timeout").await;
     let log = default_adapter.failure_log(&default_id).await;
-    assert!(log.contains("gateway_timeout") && log.contains("Elapsed"));
+    assert_eq!(system_record(&log)["outcome"], "deadline");
+    assert_eq!(system_record(&log)["failure_category"], "gateway_timeout");
 
     assert!(raised_elapsed >= Duration::from_secs(31));
     let raised_id = assert_binary_success(raised_response, OUTPUT).await;
@@ -1414,23 +1732,73 @@ async fn scheduler_failures_return_safe_correlated_errors_without_forwarding_ide
         .unwrap();
     let caller_id = "21c6de50-94c5-494c-afbb-bad0ab68a345";
     let mut ids = std::collections::HashSet::new();
-    for (code, status, public_error) in [
-        (tonic::Code::ResourceExhausted, 429, "resource_exhausted"),
-        (tonic::Code::Unavailable, 503, "service_unavailable"),
-        (tonic::Code::DeadlineExceeded, 504, "gateway_timeout"),
-        (tonic::Code::Internal, 500, "internal_error"),
-        (tonic::Code::Unknown, 500, "internal_error"),
-        (tonic::Code::InvalidArgument, 500, "internal_error"),
-        (tonic::Code::NotFound, 500, "internal_error"),
-        (tonic::Code::FailedPrecondition, 500, "internal_error"),
-        (tonic::Code::PermissionDenied, 500, "internal_error"),
-        (tonic::Code::Unauthenticated, 500, "internal_error"),
-        (tonic::Code::Cancelled, 500, "internal_error"),
-        (tonic::Code::Aborted, 500, "internal_error"),
-        (tonic::Code::OutOfRange, 500, "internal_error"),
-        (tonic::Code::Unimplemented, 500, "internal_error"),
-        (tonic::Code::DataLoss, 500, "internal_error"),
-        (tonic::Code::AlreadyExists, 500, "internal_error"),
+    for (code, status, public_error, grpc_code) in [
+        (
+            tonic::Code::ResourceExhausted,
+            429,
+            "resource_exhausted",
+            "RESOURCE_EXHAUSTED",
+        ),
+        (
+            tonic::Code::Unavailable,
+            503,
+            "service_unavailable",
+            "UNAVAILABLE",
+        ),
+        (
+            tonic::Code::DeadlineExceeded,
+            504,
+            "gateway_timeout",
+            "DEADLINE_EXCEEDED",
+        ),
+        (tonic::Code::Internal, 500, "internal_error", "INTERNAL"),
+        (tonic::Code::Unknown, 500, "internal_error", "UNKNOWN"),
+        (
+            tonic::Code::InvalidArgument,
+            500,
+            "internal_error",
+            "INVALID_ARGUMENT",
+        ),
+        (tonic::Code::NotFound, 500, "internal_error", "NOT_FOUND"),
+        (
+            tonic::Code::FailedPrecondition,
+            500,
+            "internal_error",
+            "FAILED_PRECONDITION",
+        ),
+        (
+            tonic::Code::PermissionDenied,
+            500,
+            "internal_error",
+            "PERMISSION_DENIED",
+        ),
+        (
+            tonic::Code::Unauthenticated,
+            500,
+            "internal_error",
+            "UNAUTHENTICATED",
+        ),
+        (tonic::Code::Cancelled, 500, "internal_error", "CANCELLED"),
+        (tonic::Code::Aborted, 500, "internal_error", "ABORTED"),
+        (
+            tonic::Code::OutOfRange,
+            500,
+            "internal_error",
+            "OUT_OF_RANGE",
+        ),
+        (
+            tonic::Code::Unimplemented,
+            500,
+            "internal_error",
+            "UNIMPLEMENTED",
+        ),
+        (tonic::Code::DataLoss, 500, "internal_error", "DATA_LOSS"),
+        (
+            tonic::Code::AlreadyExists,
+            500,
+            "internal_error",
+            "ALREADY_EXISTS",
+        ),
     ] {
         let diagnostic = format!("private scheduler/worker diagnostic for {code:?}");
         let failure = Status::with_details(
@@ -1464,11 +1832,15 @@ async fn scheduler_failures_return_safe_correlated_errors_without_forwarding_ide
         assert_eq!(context.values["http.path"], "/invoke");
         assert_eq!(context.values["http.query"], "key=one&key=two");
         let log = adapter.failure_log(&id).await;
-        assert!(log.contains(&diagnostic), "missing internal cause: {log}");
         assert!(
-            log.contains("private-grpc-details"),
-            "missing gRPC error details: {log}"
+            !log.contains(&diagnostic),
+            "private upstream cause leaked: {log}"
         );
+        assert!(!log.contains("private-grpc-details"));
+        let record = system_record(&log);
+        assert_eq!(record["failure_category"], public_error);
+        assert_eq!(record["grpc_code"], grpc_code);
+        assert_eq!(record["http_status"], status);
         for secret in std::iter::once(caller_id)
             .chain(EXCLUDED_CALLER_HEADERS.iter().map(|(_, value)| *value))
         {
@@ -1499,13 +1871,11 @@ async fn unreachable_scheduler_returns_safe_correlated_service_unavailable() {
     assert_eq!(response.status(), 503);
     let id = assert_json_error(response, "service_unavailable").await;
     let log = adapter.failure_log(&id).await;
-    assert!(
-        log.contains("Unavailable"),
-        "missing gRPC failure classification: {log}"
-    );
-    assert!(
-        log.contains("ConnectionRefused"),
-        "missing transport failure cause: {log}"
+    assert_eq!(system_record(&log)["grpc_code"], "UNAVAILABLE");
+    assert!(!log.contains("ConnectionRefused"));
+    assert_eq!(
+        system_record(&log)["failure_category"],
+        "service_unavailable"
     );
     assert!(!log.contains("caller-controlled"));
 }
@@ -1533,6 +1903,11 @@ async fn function_problems_and_missing_results_return_generic_correlated_interna
         ),
         (None, vec!["missing result"]),
     ] {
+        let expected_category = if result.is_none() {
+            "missing_result"
+        } else {
+            "function_problem"
+        };
         let mut scheduler = TestScheduler::with_reply(Ok(InvokeResponse { result })).await;
         let mut adapter = Adapter::start(&scheduler.endpoint).await;
         let response = client
@@ -1555,10 +1930,19 @@ async fn function_problems_and_missing_results_return_generic_correlated_interna
             id
         );
         let log = adapter.failure_log(&id).await;
+        assert_eq!(system_record(&log)["failure_category"], expected_category);
+        assert_eq!(
+            system_record(&log)["outcome"],
+            if expected_category == "function_problem" {
+                "function_problem"
+            } else {
+                "failure"
+            }
+        );
         for diagnostic in diagnostics {
             assert!(
-                log.contains(diagnostic),
-                "missing private diagnostic {diagnostic:?}: {log}"
+                !log.contains(diagnostic),
+                "private diagnostic leaked {diagnostic:?}: {log}"
             );
         }
         assert!(!log.contains("caller-controlled"));
@@ -1619,15 +2003,9 @@ async fn adapter_errors_return_safe_json_and_log_the_generated_id_without_invoki
         assert!(ids.insert(id.clone()));
         let log = adapter.failure_log(&id).await;
         assert!(log.contains(code), "missing error classification: {log}");
-        if status == 413 {
-            assert!(
-                log.to_ascii_lowercase().contains("length"),
-                "missing body-limit cause: {log}"
-            );
-        } else {
-            assert!(log.contains(method), "missing request method: {log}");
-            assert!(log.contains(path), "missing route-error path: {log}");
-        }
+        assert_eq!(system_record(&log)["http_status"], status);
+        assert!(!log.contains(path), "request path leaked: {log}");
+        assert!(!log.contains("LengthLimitError"));
         assert!(!log.contains("caller-controlled"));
         assert!(!log.contains("caller-cookie"));
         assert!(matches!(
@@ -1669,10 +2047,8 @@ async fn malformed_request_body_returns_correlated_bad_request_not_payload_too_l
     assert_eq!(body, r#"{"error":"bad_request"}"#);
     let log = adapter.failure_log(id).await;
     assert!(log.contains("bad_request"));
-    assert!(
-        log.to_ascii_lowercase().contains("body"),
-        "missing body-read diagnostic: {log}"
-    );
+    assert_eq!(system_record(&log)["failure_category"], "bad_request");
+    assert!(!log.contains("invalid chunk"));
     assert!(!log.contains("caller-controlled"));
     assert!(matches!(
         scheduler.invocations.try_recv(),

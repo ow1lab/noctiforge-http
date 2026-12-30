@@ -14,7 +14,7 @@ impl Drop for Process {
     }
 }
 
-fn assert_rejected(args: &[&std::ffi::OsStr]) {
+fn assert_rejected(args: &[&std::ffi::OsStr]) -> String {
     let mut process = Process(
         Command::new(env!("CARGO_BIN_EXE_noctiforge-http"))
             .args(args)
@@ -44,12 +44,59 @@ fn assert_rejected(args: &[&std::ffi::OsStr]) {
         .read_to_string(&mut stderr)
         .unwrap();
     assert!(
-        !stderr.contains("listening on"),
+        !stderr.contains("gateway_started"),
         "invalid configuration opened a listener: {stderr}"
     );
     assert!(
         !stderr.is_empty(),
         "startup failure should explain its cause"
+    );
+    stderr
+}
+
+#[test]
+fn startup_failures_are_safe_json_and_management_bind_failure_prevents_readiness() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("private-config-path-secret.toml");
+    let args = [std::ffi::OsStr::new("--config"), path.as_os_str()];
+    let valid = format!(
+        "listen = \"127.0.0.1:0\"\nhealth_listen = \"127.0.0.1:0\"\nscheduler_endpoint = \"http://127.0.0.1:50051\"\n[[routes]]\nmethod = \"POST\"\npath = \"/private-route-secret\"\nartifact = \"{DIGEST}\"\n"
+    );
+    std::fs::write(
+        &path,
+        valid.replace(
+            "http://127.0.0.1:50051",
+            "http://private-user:private-password-secret@127.0.0.1:50051",
+        ),
+    )
+    .unwrap();
+    let stderr = assert_rejected(&args);
+    let failure: serde_json::Value = serde_json::from_str(stderr.trim()).unwrap();
+    assert_eq!(failure["event"], "startup_failed");
+    assert_eq!(failure["component"], "gateway");
+    assert_eq!(failure["log_kind"], "system");
+    assert!(failure.get("invocation_id").is_none());
+    for secret in [
+        "private-config-path",
+        "private-user",
+        "private-password",
+        "private-route",
+    ] {
+        assert!(!stderr.contains(secret), "startup secret leaked: {stderr}");
+    }
+    let occupied = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    std::fs::write(
+        &path,
+        valid.replace(
+            "health_listen = \"127.0.0.1:0\"",
+            &format!("health_listen = \"{}\"", occupied.local_addr().unwrap()),
+        ),
+    )
+    .unwrap();
+    let stderr = assert_rejected(&args);
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(stderr.trim()).unwrap()["event"],
+        "startup_failed"
     );
 }
 
@@ -66,6 +113,7 @@ fn startup_requires_an_explicit_readable_valid_configuration() {
     let valid = format!(
         r#"
 listen = "127.0.0.1:0"
+health_listen = "127.0.0.1:0"
 scheduler_endpoint = "http://127.0.0.1:50051"
 [[routes]]
 method = "POST"
@@ -86,6 +134,14 @@ artifact = "{DIGEST}"
         valid.replace("http://127.0.0.1:50051", "http://127.0.0.1"),
         valid.replace("http://127.0.0.1:50051", "http://:50051"),
         valid.replace("127.0.0.1:0", "invalid address"),
+        valid.replace(
+            "health_listen = \"127.0.0.1:0\"",
+            "health_listen = \"0.0.0.0:0\"",
+        ),
+        valid.replace(
+            "health_listen = \"127.0.0.1:0\"",
+            "health_listen = \"[::]:0\"",
+        ),
         valid.replace("method = \"POST\"", "method = \"BAD METHOD\""),
         valid.replace("/invoke", "relative"),
         valid.replace("/invoke", "/invoke?query"),
@@ -130,6 +186,7 @@ fn startup_rejects_invalid_body_timeout_and_shutdown_limits_before_listening() {
                 format!(
                     r#"
 listen = "127.0.0.1:0"
+health_listen = "127.0.0.1:0"
 scheduler_endpoint = "http://127.0.0.1:50051"
 {key} = {value}
 [[routes]]
@@ -178,7 +235,7 @@ fn startup_rejects_malformed_and_ambiguous_invocation_routes_in_either_order() {
             }
             eprintln!("startup rejection patterns {patterns:?}");
             let mut config =
-                "listen = \"127.0.0.1:0\"\nscheduler_endpoint = \"http://127.0.0.1:50051\"\n"
+                "listen = \"127.0.0.1:0\"\nhealth_listen = \"127.0.0.1:0\"\nscheduler_endpoint = \"http://127.0.0.1:50051\"\n"
                     .to_owned();
             for pattern in patterns {
                 config.push_str(&format!(
@@ -199,6 +256,7 @@ fn omitted_listener_defaults_to_loopback() {
         &path,
         format!(
             r#"
+health_listen = "127.0.0.1:0"
 scheduler_endpoint = "http://127.0.0.1:50051"
 [[routes]]
 method = "POST"
@@ -229,10 +287,15 @@ artifact = "{DIGEST}"
             .unwrap();
         let _ = tx.send(line);
     });
-    assert_eq!(
-        rx.recv_timeout(Duration::from_secs(5)).unwrap(),
-        "listening on 127.0.0.1:8080"
-    );
+    let startup: serde_json::Value =
+        serde_json::from_str(&rx.recv_timeout(Duration::from_secs(5)).unwrap()).unwrap();
+    assert_eq!(startup["event"], "gateway_started");
+    assert_eq!(startup["component"], "gateway");
+    assert_eq!(startup["log_kind"], "system");
+    assert_eq!(startup["invocation_listen"], "127.0.0.1:8080");
+    let health: std::net::SocketAddr = startup["health_listen"].as_str().unwrap().parse().unwrap();
+    assert!(health.ip().is_loopback());
+    assert_ne!(health.port(), 0);
     assert!(process.0.try_wait().unwrap().is_none());
 }
 
@@ -268,7 +331,7 @@ fn startup_rejects_malformed_wildcard_and_transport_custom_allow_headers() {
     ] {
         eprintln!("invalid custom_allow_headers = {value}");
         std::fs::write(&path, format!(
-            "listen = \"127.0.0.1:0\"\nscheduler_endpoint = \"http://127.0.0.1:50051\"\n[[routes]]\nmethod = \"POST\"\npath = \"/invoke\"\nartifact = \"{DIGEST}\"\ncustom_allow_headers = {value}\n"
+            "listen = \"127.0.0.1:0\"\nhealth_listen = \"127.0.0.1:0\"\nscheduler_endpoint = \"http://127.0.0.1:50051\"\n[[routes]]\nmethod = \"POST\"\npath = \"/invoke\"\nartifact = \"{DIGEST}\"\ncustom_allow_headers = {value}\n"
         )).unwrap();
         assert_rejected(&args);
     }

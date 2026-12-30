@@ -32,6 +32,7 @@ def main():
         config = Path(directory) / "runtime deployment.toml"
         config.write_text(
             'listen = "127.0.0.1:0"\n'
+            'health_listen = "127.0.0.1:0"\n'
             f'scheduler_endpoint = "http://127.0.0.1:{unavailable.getsockname()[1]}"\n'
             'request_timeout_ms = 2000\n'
             '[[routes]]\n'
@@ -65,9 +66,26 @@ def main():
                     raise AssertionError(f"App did not become ready: {logs}") from None
                 assert line is not None, f"App exited before listening: {logs}"
                 logs.append(line)
-                if line.startswith("listening on "):
-                    address = line.removeprefix("listening on ")
+                try:
+                    event = json.loads(line)
+                except json.JSONDecodeError:
+                    continue  # Nix itself may report build progress on stderr.
+                if event.get("event") == "gateway_started":
+                    assert event["component"] == "gateway"
+                    assert event["log_kind"] == "system"
+                    address = event["invocation_listen"]
+                    health_address = event["health_listen"]
                     break
+            for path, body in [("/healthz", b"ok\n"), ("/readyz", b"ready\n")]:
+                connection = http.client.HTTPConnection(health_address, timeout=5)
+                try:
+                    connection.request("GET", path)
+                    response = connection.getresponse()
+                    assert response.status == 200
+                    assert response.read() == body
+                    assert response.getheader("X-Invocation-Id") is None
+                finally:
+                    connection.close()
             ids = set()
             for method, path, body, status, code in [
                 ("GET", "/runtime-only", None, 405, "method_not_allowed"),

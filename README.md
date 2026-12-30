@@ -90,7 +90,9 @@ curl --include --request POST \
 unreadable, or invalid configuration exits unsuccessfully before listening. The
 listener defaults to `127.0.0.1:8080`. `listen` accepts a numeric IP and port;
 `scheduler_endpoint` is an absolute plaintext `http://host:port` gRPC endpoint.
-Unknown configuration fields are rejected.
+Unknown configuration fields are rejected. A separate loopback-only management
+listener defaults to `127.0.0.1:51054`; set top-level `health_listen` to change it
+(or use port `0` for an ephemeral port). Both listeners must bind successfully.
 
 Each `[[routes]]` entry requires an explicit case-sensitive HTTP `method`, an
 absolute `path` pattern, and an `artifact` in `sha256:<64 hex digits>` form. Use the
@@ -125,17 +127,18 @@ in-flight request retains its original route, digest, scheduler, body/timeout
 budget, and header policy until it finishes.
 
 Invalid TOML, ambiguous routes, invalid settings, and missing/unreadable files
-produce a private stderr diagnostic while the last valid snapshot keeps serving.
-The watcher remains eligible for subsequent changes, including restoration of
-identical known-good bytes after a read failure. Unchanged contents/read errors
-are not repeatedly logged. Reload diagnostics escape multi-line errors onto one
-line. Scheduler connectivity is not a configuration-validation check: a valid
+produce a safe structured stderr diagnostic while the last valid snapshot keeps
+serving. The watcher remains eligible for subsequent changes, including restoration
+of identical known-good bytes after a read failure. Unchanged contents/read errors
+are not repeatedly logged. Reload diagnostics contain static categories, not raw
+configuration, filenames, or error chains. Scheduler connectivity is not a
+configuration-validation check: a valid
 new endpoint activates even if it is temporarily unavailable, then invocations
 return the normal safe 503 error.
 
-`listen` is fixed for the process. A replacement that changes it is rejected in
-full with a restart-required diagnostic; restart the CLI to move the listener.
-Other changes do not require a restart. Prefer atomic replacement to avoid
+`listen` and `health_listen` are fixed for the process. A replacement that changes
+either is rejected in full with a restart-required diagnostic; restart the CLI to
+move a listener. Other changes do not require a restart. Prefer atomic replacement to avoid
 publishing a valid but unintended intermediate file during an in-place edit.
 
 ### Shutdown
@@ -338,20 +341,30 @@ A backend `NotFound` or `InvalidArgument` is an internal invocation failure, not
 public routing/client error. Private gRPC messages/details, function problem
 fields, and stack traces never appear in public error bodies.
 
-Detailed failure causes go to **stderr**, correlated with the generated ID:
+Safe structured JSON events go to **stderr**, correlated with the generated
+`invocation_id`. Trusted fields identify `component="gateway"` and
+`log_kind="system"`. Terminal observations include duration, outcome, HTTP status,
+and safe failure category/gRPC code when applicable. Selected invocation routes
+use configuration generation and route index—not raw path patterns. Raw upstream
+errors, function Problem details, payloads, headers, paths, queries, and context
+maps are never system diagnostics. Caller identity headers are not trusted, and a
+caller-supplied invocation ID is ignored.
 
-```text
-invocation <generated UUID>: status=429 error=resource_exhausted cause=Status { ... }
-```
+A terminal observation describes the handler's result, not proof of response
+delivery or remote cancellation. Diagnostics are bounded, nonblocking, and
+best-effort under overload. Startup discovery is a JSON `gateway_started` event
+containing the actual bound invocation and management addresses.
 
-Keep these logs private: function problem details and upstream diagnostics may be
-sensitive. Diagnostic values are debug-escaped so embedded newlines stay on the
-same log line. The adapter does not log request headers, cookies, or payloads.
-Caller identity headers are not trusted, and a caller-supplied invocation ID is
-ignored.
-Routing failure logs include the request method and raw path, but not the query.
-All application errors use the same response/logging helper, including routing,
-body-limit, header-validation, and timeout failures.
+### Operational probes
+
+The separate management listener serves `GET /healthz` for liveness and
+`GET /readyz` for **adapter-local readiness**. Readiness means valid configuration
+and accepting invocations; it does not promise scheduler reachability or live
+Workers. A failed reload retains readiness while the last valid snapshot remains
+usable. Shutdown revokes readiness before draining. Probes never dispatch an
+invocation or contact the scheduler, and public invocation routes with these paths
+are unaffected. See [observability and probe contracts](docs/observability.md) for
+response semantics, limits, event fields, and qualification ownership.
 
 **Security:** Anyone who can reach the HTTP listener can invoke configured routes.
 Authentication, TLS termination, rate limiting, and CORS are not built in. Use a
