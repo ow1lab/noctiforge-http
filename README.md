@@ -118,10 +118,11 @@ mv /path/to/adapter.toml.next /path/to/adapter.toml
 
 A changed file is parsed and its complete invocation route table, scheduler
 endpoint, and limits validated before activation. Valid routes, artifact digests,
-scheduler connection, per-invocation-route header policies, and request limits
-are published as one immutable snapshot. New requests, including requests on existing keep-alive connections, use the new
-snapshot. An in-flight request retains its original route, digest, scheduler,
-body/timeout budget, and header policy until it finishes.
+scheduler connection, per-invocation-route header policies, request limits, and
+shutdown grace period are published as one immutable snapshot. New requests,
+including requests on existing keep-alive connections, use the new snapshot. An
+in-flight request retains its original route, digest, scheduler, body/timeout
+budget, and header policy until it finishes.
 
 Invalid TOML, ambiguous routes, invalid settings, and missing/unreadable files
 produce a private stderr diagnostic while the last valid snapshot keeps serving.
@@ -136,6 +137,38 @@ return the normal safe 503 error.
 full with a restart-required diagnostic; restart the CLI to move the listener.
 Other changes do not require a restart. Prefer atomic replacement to avoid
 publishing a valid but unintended intermediate file during an in-place edit.
+
+### Shutdown
+
+The positive-integer top-level TOML setting `shutdown_grace_period_ms` defaults
+to `30000` (30 seconds) and reloads atomically with the other settings. Place it
+before any `[[routes]]` entries. Zero, negative, non-integer, and out-of-range
+values reject startup or the entire replacement configuration.
+
+The first `SIGINT` or `SIGTERM` on Unix (Ctrl-C on non-Unix platforms) stops the
+listener and handler admission, captures the currently published shutdown grace
+period once, and stops hot reload, discarding unpublished candidates. Only
+requests that have entered the handler may finish body reading, invocation, and
+response transmission. Their original request timeout is unchanged; shutdown
+does not reset it. Partial headers and unadmitted keep-alive or pipelined requests
+are closed without invocation, with no promised HTTP shutdown error response.
+
+One absolute deadline covers the entire shutdown, including response
+transmission, local cleanup, and runtime teardown. Deadline expiry or a second
+shutdown signal force-closes connections and cancels local tasks. Cooperative
+reload work is cancelled and its watcher awaited on a clean drain, together with
+connection tasks. Forced shutdown requests cancellation and reaps ready task
+completions without waiting for remaining task destructors. Already-running
+blocking validation or filesystem work cannot be interrupted and may be abandoned
+at process exit rather than prolonging runtime teardown. The bound is subject to
+normal OS scheduling, not a real-time guarantee. Both clean and forced shutdown
+exit successfully, with best-effort warnings on forced shutdown. Runtime diagnostics
+use a bounded, nonblocking queue: a slow stderr sink can cause messages to be
+dropped, and forced exit never waits for their delivery. A clean drain attempts to
+flush diagnostics only within the same shutdown deadline. Local cancellation does
+not guarantee remote scheduler/worker cancellation. Signal-handler setup failures
+are startup errors before readiness. See the
+[full shutdown contract](docs/http-adapter.md#shutdown-contract).
 
 ### Request limits
 

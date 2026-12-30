@@ -1,9 +1,11 @@
 mod config;
+mod diagnostics;
 mod forwarded_headers;
 mod live_config;
 mod routing;
+mod shutdown;
 
-use std::{collections::HashMap, convert::Infallible, path::PathBuf, sync::Arc};
+use std::{collections::HashMap, io, path::PathBuf, sync::Arc, time::Instant};
 
 use anyhow::Context as _;
 use bytes::Bytes;
@@ -30,40 +32,117 @@ struct Args {
     config: PathBuf,
 }
 
-#[tokio::main]
-async fn main() -> anyhow::Result<()> {
+fn main() -> anyhow::Result<()> {
     let args = Args::parse();
-    let active = LiveConfig::start(args.config).await?;
+    diagnostics::init().context("starting diagnostics writer")?;
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()?;
+    let result = runtime.block_on(run(args));
+    // Cooperative tasks have drained or been aborted. Dropping a runtime would
+    // still wait indefinitely for blocking reload validation/filesystem work;
+    // do not let that work extend the deadline or delay a forced shutdown.
+    runtime.shutdown_background();
+    result
+}
+
+async fn run(args: Args) -> anyhow::Result<()> {
+    let mut signals = shutdown::Signals::register().await?;
+    let (active, mut reload) = LiveConfig::start(args.config).await?;
     let listener = tokio::net::TcpListener::bind(active.snapshot().config.listen)
         .await
         .context("binding HTTP listener")?;
-    eprintln!("listening on {}", listener.local_addr()?);
-    loop {
-        let (stream, peer) = listener
-            .accept()
-            .await
-            .context("accepting HTTP connection")?;
-        let active = Arc::clone(&active);
-        tokio::spawn(async move {
-            let service = service_fn(move |request| {
-                // Load per request, not per connection: keep-alive clients see reloads too.
-                let snapshot = active.snapshot();
-                async move { Ok::<_, Infallible>(handle(&snapshot, request).await) }
-            });
-            if let Err(cause) = http1::Builder::new()
-                .serve_connection(TokioIo::new(stream), service)
-                .await
-            {
-                eprintln!("HTTP connection {peer}: {cause}");
+    let mut connections = tokio::task::JoinSet::new();
+    diagnostics::readiness(format!("listening on {}", listener.local_addr()?));
+    let first_signal = loop {
+        tokio::select! {
+            biased;
+            signal = signals.recv() => break signal?,
+            _ = connections.join_next(), if !connections.is_empty() => {},
+            accepted = listener.accept() => {
+                let (stream, peer) = accepted.context("accepting HTTP connection")?;
+                let active = Arc::clone(&active);
+                let mut stopped = active.subscribe_stop();
+                connections.spawn(async move {
+                    let service = service_fn(move |request| {
+                        // Admission and snapshot capture are atomic with stop and reload.
+                        // Rejected keep-alive/pipelined requests close the connection.
+                        let snapshot = active.admit();
+                        async move {
+                            match snapshot {
+                                Some(snapshot) => Ok(handle(&snapshot, request).await),
+                                None => Err(io::Error::other("HTTP admission stopped")),
+                            }
+                        }
+                    });
+                    let connection = http1::Builder::new()
+                        .serve_connection(TokioIo::new(stream), service);
+                    tokio::pin!(connection);
+                    let result = if *stopped.borrow_and_update() {
+                        connection.as_mut().graceful_shutdown();
+                        connection.await
+                    } else {
+                        tokio::select! {
+                            biased;
+                            _ = stopped.changed() => {
+                                connection.as_mut().graceful_shutdown();
+                                connection.await
+                            }
+                            result = &mut connection => result,
+                        }
+                    };
+                    if let Err(cause) = result {
+                        diagnostics::log(format!("HTTP connection {peer}: {cause}"));
+                    }
+                });
             }
-        });
+        }
+    };
+    let deadline = active.stop();
+    drop(listener);
+    diagnostics::log(format!(
+        "shutdown started: {first_signal}; draining HTTP connections"
+    ));
+    let mut drain = Box::pin(async {
+        while connections.join_next().await.is_some() {}
+        if let Err(cause) = (&mut reload).await {
+            diagnostics::log(format!("configuration reload task: {cause}"));
+        }
+        diagnostics::log("shutdown drained: all HTTP connections completed".into());
+        if let Some(flushed) = diagnostics::flush() {
+            let _ = flushed.await;
+        }
+    });
+    let forced = tokio::select! {
+        biased;
+        signal = signals.recv() => {
+            diagnostics::log(format!("shutdown forced: second signal {}", signal?));
+            true
+        }
+        _ = tokio::time::sleep_until(deadline.into()) => {
+            diagnostics::log("shutdown grace expired; aborting HTTP connections".into());
+            true
+        }
+        _ = &mut drain => false,
+    };
+    // Release the drain future's borrows before aborting and reaping owned tasks.
+    drop(drain);
+    if forced {
+        connections.abort_all();
+        reload.abort();
+        // Aborted futures are reaped when ready; the runtime owns any remaining
+        // cancellation and may not wait beyond the same absolute deadline.
+        while connections.try_join_next().is_some() {}
     }
+    Ok(())
 }
 
 async fn handle(app: &Snapshot, request: Request) -> Response {
     let id = Uuid::new_v4().to_string();
+    let now = Instant::now();
+    let deadline = now.checked_add(app.config.request_timeout).unwrap_or(now);
     let mut response =
-        match tokio::time::timeout(app.config.request_timeout, invoke(app, request, &id)).await {
+        match tokio::time::timeout_at(deadline.into(), invoke(app, request, &id)).await {
             Ok(response) => response,
             Err(cause) => error(&id, StatusCode::GATEWAY_TIMEOUT, "gateway_timeout", cause),
         };
@@ -196,10 +275,10 @@ fn error(
     code: &'static str,
     cause: impl std::fmt::Debug,
 ) -> Response {
-    eprintln!(
+    diagnostics::log(format!(
         "invocation {id}: status={} error={code} cause={cause:?}",
         status.as_u16()
-    );
+    ));
     response(
         status,
         "application/json",

@@ -2,14 +2,18 @@ use std::{
     io::ErrorKind,
     net::SocketAddr,
     path::PathBuf,
-    sync::{Arc, Weak},
+    sync::{Arc, Mutex, Weak},
     time::Duration,
 };
 
 use anyhow::{Context, ensure};
 use arc_swap::ArcSwap;
 use noctiforge_protocol::scheduler::scheduler_service_client::SchedulerServiceClient;
-use tokio::time::{Instant, MissedTickBehavior};
+use tokio::{
+    sync::watch,
+    task::JoinHandle,
+    time::{Instant, MissedTickBehavior},
+};
 use tonic::transport::{Channel, Endpoint};
 
 use crate::config::Config;
@@ -34,10 +38,13 @@ impl Snapshot {
 
 pub struct LiveConfig {
     current: ArcSwap<Snapshot>,
+    // Admission, publication, and stop/capture share a short synchronous critical section.
+    stopping: Mutex<bool>,
+    stop: watch::Sender<bool>,
 }
 
 impl LiveConfig {
-    pub async fn start(path: PathBuf) -> anyhow::Result<Arc<Self>> {
+    pub async fn start(path: PathBuf) -> anyhow::Result<(Arc<Self>, JoinHandle<()>)> {
         // Anchor relative paths without resolving away the configured file or symlink.
         let path = std::path::absolute(path).context("resolving configuration path")?;
         let text = tokio::fs::read_to_string(&path)
@@ -46,15 +53,51 @@ impl LiveConfig {
         let initial = Snapshot::new(Config::parse(&text)?)
             .with_context(|| format!("loading configuration {}", path.display()))?;
         let listen = initial.config.listen;
+        let (stop, mut stopped) = watch::channel(false);
         let active = Arc::new(Self {
             current: ArcSwap::from_pointee(initial),
+            stopping: Mutex::new(false),
+            stop,
         });
-        tokio::spawn(watch(path, text, listen, Arc::downgrade(&active)));
-        Ok(active)
+        let weak = Arc::downgrade(&active);
+        let reload = tokio::spawn(async move {
+            tokio::select! {
+                biased;
+                _ = stopped.changed() => {},
+                _ = watch(path, text, listen, weak) => {},
+            }
+        });
+        Ok((active, reload))
     }
 
     pub fn snapshot(&self) -> Arc<Snapshot> {
         self.current.load_full()
+    }
+
+    pub fn admit(&self) -> Option<Arc<Snapshot>> {
+        let stopping = self.stopping.lock().expect("lifecycle lock poisoned");
+        if *stopping {
+            None
+        } else {
+            Some(self.snapshot())
+        }
+    }
+
+    pub fn subscribe_stop(&self) -> watch::Receiver<bool> {
+        self.stop.subscribe()
+    }
+
+    pub fn stop(&self) -> std::time::Instant {
+        let mut stopping = self.stopping.lock().expect("lifecycle lock poisoned");
+        *stopping = true;
+        let now = std::time::Instant::now();
+        // Validation checks representability; fail closed if the clock has since
+        // moved too close to the platform's Instant limit.
+        let deadline = now
+            .checked_add(self.snapshot().config.shutdown_grace_period)
+            .unwrap_or(now);
+        self.stop.send_replace(true);
+        deadline
     }
 }
 
@@ -89,15 +132,21 @@ async fn watch(path: PathBuf, initial_text: String, listen: SocketAddr, active: 
         };
         match candidate {
             Ok(snapshot) => {
+                let stopping = active.stopping.lock().expect("lifecycle lock poisoned");
+                if *stopping {
+                    return;
+                }
                 // Publish routes, channel, and limits with a single pointer swap.
+                // The stop/capture lock prevents any publication after shutdown.
                 active.current.store(Arc::new(snapshot));
-                eprintln!("configuration reloaded from {path:?}");
+                drop(stopping);
+                crate::diagnostics::log(format!("configuration reloaded from {path:?}"));
             }
             Err(cause) => {
                 let diagnostic = format!("{cause:#}");
-                eprintln!(
+                crate::diagnostics::log(format!(
                     "configuration reload failed for {path:?}: cause={diagnostic:?}; retaining last valid snapshot"
-                );
+                ));
             }
         }
     }

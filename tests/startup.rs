@@ -105,11 +105,15 @@ artifact = "{DIGEST}"
 }
 
 #[test]
-fn startup_rejects_invalid_body_and_timeout_limits_before_listening() {
+fn startup_rejects_invalid_body_timeout_and_shutdown_limits_before_listening() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("config.toml");
     let args = [std::ffi::OsStr::new("--config"), path.as_os_str()];
-    for key in ["max_body_bytes", "request_timeout_ms"] {
+    for key in [
+        "max_body_bytes",
+        "request_timeout_ms",
+        "shutdown_grace_period_ms",
+    ] {
         for value in [
             "0",
             "-1",
