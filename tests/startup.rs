@@ -231,3 +231,41 @@ artifact = "{DIGEST}"
     );
     assert!(process.0.try_wait().unwrap().is_none());
 }
+
+#[test]
+fn startup_rejects_malformed_wildcard_and_transport_custom_allow_headers() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("adapter.toml");
+    let args = [std::ffi::OsStr::new("--config"), path.as_os_str()];
+    for value in [
+        "[\"*\"]",
+        "[\"X-*\"]",
+        "[\"\"]",
+        "[\"bad name\"]",
+        "[\"bad:name\"]",
+        "[\"bad\\r\\nname\"]",
+        "[\"café\"]",
+        "[\" ACCEPT\"]",
+        "[\"Accept \"]",
+        "[\"Connection\"]",
+        "[\"KEEP-ALIVE\"]",
+        "[\"Proxy-Connection\"]",
+        "[\"Proxy-Authenticate\"]",
+        "[\"Proxy-Authorization\"]",
+        "[\"TE\"]",
+        "[\"Trailer\"]",
+        "[\"Transfer-Encoding\"]",
+        "[\"Upgrade\"]",
+        "[\"Content-Length\"]",
+        "\"accept\"",
+        "[1]",
+        "true",
+        "{}",
+    ] {
+        eprintln!("invalid custom_allow_headers = {value}");
+        std::fs::write(&path, format!(
+            "listen = \"127.0.0.1:0\"\nscheduler_endpoint = \"http://127.0.0.1:50051\"\n[[routes]]\nmethod = \"POST\"\npath = \"/invoke\"\nartifact = \"{DIGEST}\"\ncustom_allow_headers = {value}\n"
+        )).unwrap();
+        assert_rejected(&args);
+    }
+}

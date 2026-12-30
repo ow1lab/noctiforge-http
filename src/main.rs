@@ -1,4 +1,5 @@
 mod config;
+mod forwarded_headers;
 mod live_config;
 mod routing;
 
@@ -110,6 +111,25 @@ async fn invoke(app: &Snapshot, request: Request, id: &str) -> Response {
             .into_iter()
             .map(|(name, value)| (format!("http.path.{name}"), value)),
     );
+    match selected.header_policy.serialize(request.headers()) {
+        Ok(Some(headers)) => {
+            values.insert("http.headers".to_owned(), headers);
+        }
+        Ok(None) => {}
+        Err(cause) => {
+            let (status, code) = match cause {
+                forwarded_headers::HeaderError::InvalidText => {
+                    (StatusCode::BAD_REQUEST, "bad_request")
+                }
+                forwarded_headers::HeaderError::TooManyValues
+                | forwarded_headers::HeaderError::TooLarge => (
+                    StatusCode::REQUEST_HEADER_FIELDS_TOO_LARGE,
+                    "request_header_fields_too_large",
+                ),
+            };
+            return error(id, status, code, cause);
+        }
+    }
     let body = match Limited::new(request.into_body(), app.config.max_body_bytes)
         .collect()
         .await

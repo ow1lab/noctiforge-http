@@ -15,6 +15,7 @@ clap = { version = "4", features = ["derive"] }
 noctiforge-protocol = { git = "https://github.com/ow1lab/NoctiForge.git" }
 percent-encoding = "2"
 serde = { version = "1", features = ["derive"] }
+serde_json = "1"
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "net", "signal", "fs", "sync", "time"] }
 toml = "0.9"
 tonic = "0.14"

@@ -22,6 +22,62 @@ use tonic::{Request, Response, Status};
 const DIGEST: &str = "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
 const OUTPUT: &[u8] = b"\x00function output\xff\r\n";
 
+const EXCLUDED_CALLER_HEADERS: &[(&str, &str)] = &[
+    ("authorization", "Bearer caller-secret"),
+    ("cookie", "session=caller-cookie"),
+    ("x-api-key", "api-key-sentinel"),
+    ("x-user-id", "administrator"),
+    ("x-arbitrary", "must-not-be-forwarded"),
+    ("forwarded", "for=proxy-sentinel"),
+    ("x-forwarded-for", "proxy-address-sentinel"),
+    ("x-forwarded-user", "proxy-user-sentinel"),
+    ("x-real-ip", "real-ip-sentinel"),
+    ("x-request-id", "request-id-sentinel"),
+    (
+        "traceparent",
+        "00-11111111111111111111111111111111-2222222222222222-01",
+    ),
+    ("tracestate", "vendor=trace-sentinel"),
+    ("baggage", "key=baggage-sentinel"),
+    ("if-none-match", "conditional-sentinel"),
+    ("range", "bytes=1-2"),
+    ("connection", "close, x-connection-only"),
+    ("x-connection-only", "connection-only-sentinel"),
+    ("keep-alive", "keep-alive-sentinel"),
+    ("proxy-connection", "proxy-connection-sentinel"),
+    ("proxy-authenticate", "proxy-authenticate-sentinel"),
+    ("proxy-authorization", "proxy-authorization-sentinel"),
+    ("te", "te-sentinel"),
+    ("trailer", "trailer-sentinel"),
+    ("upgrade", "upgrade-sentinel"),
+];
+
+fn excluded_caller_headers() -> http::HeaderMap {
+    EXCLUDED_CALLER_HEADERS
+        .iter()
+        .map(|(name, value)| {
+            (
+                http::HeaderName::from_static(name),
+                http::HeaderValue::from_static(value),
+            )
+        })
+        .collect()
+}
+
+fn assert_no_caller_grpc_metadata(captured: &Request<scheduler::InvokeRequest>) {
+    for (name, value) in EXCLUDED_CALLER_HEADERS {
+        // gRPC can supply its own transport fields (e.g. TE), never the caller's values.
+        assert!(
+            captured
+                .metadata()
+                .get(*name)
+                .is_none_or(|actual| actual.as_encoded_bytes() != value.as_bytes()),
+            "caller HTTP header in gRPC metadata: {name}"
+        );
+    }
+    assert!(captured.metadata().get("x-invocation-id").is_none());
+}
+
 // Expected method, raw path, wire digest, and decoded captures.
 type InvocationCase<'a> = (&'a str, &'a str, &'a str, &'a [(&'a str, &'a str)]);
 
@@ -355,8 +411,13 @@ async fn reload_publishes_scheduler_routes_and_limits_together_and_preserves_in_
         Duration::from_millis(400),
     )
     .await;
-    let mut adapter = Adapter::with_options(
+    let original_routes = format!(
+        "{}custom_allow_headers = [\"X-Old\"]\n",
+        route("POST", "/invoke", DIGEST.strip_prefix("sha256:").unwrap())
+    );
+    let mut adapter = Adapter::with_routes_and_options(
         &original_scheduler.endpoint,
+        &original_routes,
         "max_body_bytes = 4\nrequest_timeout_ms = 2000",
     )
     .await;
@@ -369,6 +430,8 @@ async fn reload_publishes_scheduler_routes_and_limits_together_and_preserves_in_
     let in_flight = tokio::spawn(async move {
         old_client
             .post(old_url)
+            .header("X-Old", "original-policy")
+            .header("X-New", "replacement-policy")
             .body(b"\x00old".to_vec())
             .send()
             .await
@@ -382,10 +445,18 @@ async fn reload_publishes_scheduler_routes_and_limits_together_and_preserves_in_
     );
     let old_invocation = old_invocation.invocation.unwrap();
     assert_eq!(old_invocation.payload, b"\x00old");
-    let old_id = old_invocation.context.unwrap().invocation_id;
+    let old_context = old_invocation.context.unwrap();
+    let old_id = old_context.invocation_id;
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&old_context.values["http.headers"]).unwrap(),
+        serde_json::json!({"accept": ["*/*"], "x-old": ["original-policy"]})
+    );
 
     let digest = "1111111111111111111111111111111111111111111111111111111111111111";
-    let routes = route("POST", "/new/{name}", digest);
+    let routes = format!(
+        "{}custom_allow_headers = [\"X-New\"]\n",
+        route("POST", "/new/{name}", digest)
+    );
     adapter.replace_configuration(
         &new_scheduler.endpoint,
         &routes,
@@ -394,6 +465,8 @@ async fn reload_publishes_scheduler_routes_and_limits_together_and_preserves_in_
     adapter.log_containing("configuration reloaded").await;
     let response = client
         .post(format!("{}/new/alice", adapter.url))
+        .header("X-Old", "original-policy")
+        .header("X-New", "replacement-policy")
         .body(b"\x00new\xff!".to_vec())
         .send()
         .await
@@ -408,6 +481,10 @@ async fn reload_publishes_scheduler_routes_and_limits_together_and_preserves_in_
     let context = captured.context.unwrap();
     assert_eq!(context.invocation_id, id);
     assert_eq!(context.values["http.path.name"], "alice");
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&context.values["http.headers"]).unwrap(),
+        serde_json::json!({"accept": ["*/*"], "x-new": ["replacement-policy"]})
+    );
 
     // New timeout is 150 ms, but the original 1-second call still has its 2-second budget.
     assert_eq!(
@@ -420,6 +497,8 @@ async fn reload_publishes_scheduler_routes_and_limits_together_and_preserves_in_
     ));
     let response = client
         .post(format!("{}/new/alice", adapter.url))
+        .header("X-Old", "original-policy")
+        .header("X-New", "replacement-policy")
         .body(vec![255; 9])
         .send()
         .await
@@ -439,6 +518,8 @@ async fn reload_publishes_scheduler_routes_and_limits_together_and_preserves_in_
     adapter.log_containing("configuration reloaded").await;
     let response = client
         .post(format!("{}/new/alice", adapter.url))
+        .header("X-Old", "original-policy")
+        .header("X-New", "replacement-policy")
         .body(b"\x00new\xff!".to_vec())
         .send()
         .await
@@ -458,6 +539,8 @@ async fn assert_original_configuration_serves(
 ) {
     let response = client
         .post(format!("{}/invoke", adapter.url))
+        .header("X-Old", "original-policy")
+        .header("X-New", "replacement-policy")
         .body(b"\x00old".to_vec())
         .send()
         .await
@@ -470,15 +553,25 @@ async fn assert_original_configuration_serves(
     );
     let invocation = invocation.invocation.unwrap();
     assert_eq!(invocation.payload, b"\x00old");
-    assert_eq!(invocation.context.unwrap().invocation_id, id);
+    let context = invocation.context.unwrap();
+    assert_eq!(context.invocation_id, id);
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&context.values["http.headers"]).unwrap(),
+        serde_json::json!({"accept": ["*/*"], "x-old": ["original-policy"]})
+    );
 }
 
 #[tokio::test]
 async fn failed_replacements_retain_the_last_snapshot_and_later_valid_changes_recover() {
     let mut original_scheduler = TestScheduler::start().await;
     let mut new_scheduler = TestScheduler::start().await;
-    let mut adapter = Adapter::with_options(
+    let original_routes = format!(
+        "{}custom_allow_headers = [\"X-Old\"]\n",
+        route("POST", "/invoke", DIGEST.strip_prefix("sha256:").unwrap())
+    );
+    let mut adapter = Adapter::with_routes_and_options(
         &original_scheduler.endpoint,
+        &original_routes,
         "max_body_bytes = 4\nrequest_timeout_ms = 2000",
     )
     .await;
@@ -496,6 +589,9 @@ async fn failed_replacements_retain_the_last_snapshot_and_later_valid_changes_re
     for invalid in [
         "not TOML".to_owned(),
         original.replace(DIGEST, "sha256:bad"),
+        original.replace("X-Old", "bad name"),
+        original.replace("X-Old", "*"),
+        original.replace("X-Old", "cOnTeNt-LeNgTh"),
         original.replace("max_body_bytes = 4", "max_body_bytes = 0"),
         original.replace("request_timeout_ms = 2000", "request_timeout_ms = 0"),
         original.replace(&original_scheduler.endpoint, "invalid scheduler endpoint"),
@@ -533,12 +629,17 @@ async fn failed_replacements_retain_the_last_snapshot_and_later_valid_changes_re
     let new_digest = "1111111111111111111111111111111111111111111111111111111111111111";
     adapter.replace_configuration(
         &new_scheduler.endpoint,
-        &route("POST", "/recovered", new_digest),
+        &format!(
+            "{}custom_allow_headers = [\"X-New\"]\n",
+            route("POST", "/recovered", new_digest)
+        ),
         "max_body_bytes = 8\nrequest_timeout_ms = 1000",
     );
     adapter.log_containing("configuration reloaded").await;
     let response = client
         .post(format!("{}/recovered", adapter.url))
+        .header("X-Old", "original-policy")
+        .header("X-New", "replacement-policy")
         .body(b"\x00new\xff!".to_vec())
         .send()
         .await
@@ -548,7 +649,12 @@ async fn failed_replacements_retain_the_last_snapshot_and_later_valid_changes_re
     assert_eq!(invocation.digest, new_digest);
     let invocation = invocation.invocation.unwrap();
     assert_eq!(invocation.payload, b"\x00new\xff!");
-    assert_eq!(invocation.context.unwrap().invocation_id, id);
+    let context = invocation.context.unwrap();
+    assert_eq!(context.invocation_id, id);
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&context.values["http.headers"]).unwrap(),
+        serde_json::json!({"accept": ["*/*"], "x-new": ["replacement-policy"]})
+    );
     let response = client
         .post(format!("{}/invoke", adapter.url))
         .send()
@@ -904,10 +1010,7 @@ async fn scheduler_failures_return_safe_correlated_errors_without_forwarding_ide
         let response = client
             .post(format!("{}/invoke?key=one&key=two", adapter.url))
             .header("X-Invocation-Id", caller_id)
-            .header("X-User-Id", "administrator")
-            .header("Authorization", "Bearer caller-secret")
-            .header("Cookie", "session=caller-cookie")
-            .header("X-Arbitrary", "must-not-be-forwarded")
+            .headers(excluded_caller_headers())
             .body(b"\x00request\xff".to_vec())
             .send()
             .await
@@ -917,23 +1020,13 @@ async fn scheduler_failures_return_safe_correlated_errors_without_forwarding_ide
         assert_ne!(id, caller_id);
         assert!(ids.insert(id.clone()));
         let captured = scheduler.receive_rpc().await;
-        for header in [
-            "x-invocation-id",
-            "x-user-id",
-            "authorization",
-            "cookie",
-            "x-arbitrary",
-        ] {
-            assert!(
-                captured.metadata().get(header).is_none(),
-                "forwarded caller header {header}"
-            );
-        }
+        assert_no_caller_grpc_metadata(&captured);
         let invocation = captured.into_inner().invocation.unwrap();
         assert_eq!(invocation.payload, b"\x00request\xff");
         let context = invocation.context.unwrap();
         assert_eq!(context.invocation_id, id);
-        assert_eq!(context.values.len(), 3);
+        assert_eq!(context.values.len(), 4);
+        assert_only_client_accept_header(&context.values);
         assert_eq!(context.values["http.method"], "POST");
         assert_eq!(context.values["http.path"], "/invoke");
         assert_eq!(context.values["http.query"], "key=one&key=two");
@@ -943,12 +1036,9 @@ async fn scheduler_failures_return_safe_correlated_errors_without_forwarding_ide
             log.contains("private-grpc-details"),
             "missing gRPC error details: {log}"
         );
-        for secret in [
-            caller_id,
-            "caller-secret",
-            "caller-cookie",
-            "must-not-be-forwarded",
-        ] {
+        for secret in std::iter::once(caller_id)
+            .chain(EXCLUDED_CALLER_HEADERS.iter().map(|(_, value)| *value))
+        {
             assert!(
                 !log.contains(secret),
                 "caller data should not be logged: {log}"
@@ -1197,7 +1287,8 @@ artifact = "{DIGEST}"
     assert_eq!(invocation.payload, b"\x00original\xff\r\n");
     let context = invocation.context.unwrap();
     assert_eq!(context.invocation_id, id);
-    assert_eq!(context.values.len(), 4);
+    assert_eq!(context.values.len(), 5);
+    assert_only_client_accept_header(&context.values);
     assert_eq!(context.values["http.method"], "POST");
     assert_eq!(context.values["http.path"], "/users/caf%C3%A9+team");
     assert_eq!(context.values["http.query"], "key=one&key=two&raw=%2F+%20");
@@ -1214,10 +1305,7 @@ async fn literal_invocation_preserves_bytes_and_supplies_fresh_http_context() {
         let response = client
             .post(format!("{}/invoke{query}", adapter.url))
             .header("X-Invocation-Id", "caller-controlled")
-            .header("Authorization", "Bearer secret")
-            .header("Cookie", "session=caller-cookie")
-            .header("X-User-Id", "administrator")
-            .header("X-Arbitrary", "must-not-be-forwarded")
+            .headers(excluded_caller_headers())
             .body(b"\x00original\xff\r\n".to_vec())
             .send()
             .await
@@ -1236,16 +1324,18 @@ async fn literal_invocation_preserves_bytes_and_supplies_fresh_http_context() {
         assert_ne!(id, previous_id);
         uuid::Uuid::parse_str(&id).unwrap();
         assert_eq!(response.bytes().await.unwrap().as_ref(), OUTPUT);
-        let captured = scheduler.receive().await;
+        let captured = scheduler.receive_rpc().await;
         assert_eq!(
-            captured.digest,
+            captured.get_ref().digest,
             "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
         );
-        let invocation = captured.invocation.unwrap();
+        assert_no_caller_grpc_metadata(&captured);
+        let invocation = captured.into_inner().invocation.unwrap();
         assert_eq!(invocation.payload, b"\x00original\xff\r\n");
         let context = invocation.context.unwrap();
         assert_eq!(context.invocation_id, id);
-        assert_eq!(context.values.len(), 3);
+        assert_eq!(context.values.len(), 4);
+        assert_only_client_accept_header(&context.values);
         assert_eq!(context.values["http.method"], "POST");
         assert_eq!(context.values["http.path"], "/invoke");
         assert_eq!(
@@ -1312,7 +1402,8 @@ async fn literal_segments_win_over_captures_in_either_configuration_order() {
             let invocation = scheduler.receive().await;
             assert_eq!(&invocation.digest, digest, "{method} {path}");
             let values = invocation.invocation.unwrap().context.unwrap().values;
-            assert_eq!(values.len(), 3 + captures.len());
+            assert_eq!(values.len(), 4 + captures.len());
+            assert_only_client_accept_header(&values);
             assert_eq!(&values["http.method"], method);
             assert_eq!(&values["http.path"], path);
             assert_eq!(values["http.query"], "x=1&x=2");
@@ -1401,7 +1492,8 @@ async fn encoded_captures_preserve_segments_and_routes_require_explicit_methods(
         assert_eq!(&context.values["http.method"], method);
         assert_eq!(&context.values["http.path"], path);
         assert_eq!(context.values["http.query"], "x=1&x=2");
-        assert_eq!(context.values.len(), 3 + captures.len());
+        assert_eq!(context.values.len(), 4 + captures.len());
+        assert_only_client_accept_header(&context.values);
         for (name, value) in *captures {
             assert_eq!(&context.values[&format!("http.path.{name}")], value);
         }
@@ -1487,4 +1579,452 @@ async fn literal_routes_require_exact_paths_and_explicit_methods() {
             assert_eq!(body, format!(r#"{{"error":"{code}"}}"#));
         }
     }
+}
+
+#[tokio::test]
+async fn default_headers_preserve_text_and_repeated_values_in_http_context() {
+    let mut scheduler = TestScheduler::start().await;
+    let adapter = Adapter::start(&scheduler.endpoint).await;
+    let response = reqwest::Client::new()
+        .post(format!("{}/invoke?key=one&key=two", adapter.url))
+        .header("Content-Type", "application/example; charset=utf-8")
+        .header("AcCePt", "application/json, text/plain;q=0.5")
+        .header("Accept", "{\"format\":\"text\"}")
+        .header("Accept-Language", "en-US, fr;q=0.7")
+        .header("Content-Language", "fr")
+        .header("Content-Encoding", "gzip")
+        .body(b"\x00unchanged\xff".to_vec())
+        .send()
+        .await
+        .unwrap();
+    let id = assert_binary_success(response, OUTPUT).await;
+    let invocation = scheduler.receive().await.invocation.unwrap();
+    assert_eq!(invocation.payload, b"\x00unchanged\xff");
+    let context = invocation.context.unwrap();
+    assert_eq!(context.invocation_id, id);
+    assert_eq!(context.values["http.method"], "POST");
+    assert_eq!(context.values["http.path"], "/invoke");
+    assert_eq!(context.values["http.query"], "key=one&key=two");
+    let headers: serde_json::Value = serde_json::from_str(&context.values["http.headers"]).unwrap();
+    assert_eq!(
+        headers,
+        serde_json::json!({
+            "content-type": ["application/example; charset=utf-8"],
+            "accept": ["application/json, text/plain;q=0.5", "{\"format\":\"text\"}"],
+            "accept-language": ["en-US, fr;q=0.7"],
+            "content-language": ["fr"],
+            "content-encoding": ["gzip"]
+        })
+    );
+}
+
+#[tokio::test]
+async fn custom_allow_headers_are_additive_deduplicated_and_isolated_to_the_selected_invocation_route()
+ {
+    let mut scheduler = TestScheduler::start().await;
+    let hex = DIGEST.strip_prefix("sha256:").unwrap();
+    let routes = [
+        format!("{}custom_allow_headers = [\"X-Format\", \"x-FORMAT\", \"ACCEPT\", \"Authorization\", \"Cookie\", \"X-Invocation-Id\"]\n", route("POST", "/custom", hex)),
+        format!("{}custom_allow_headers = []\n", route("POST", "/empty", hex)),
+        route("POST", "/omitted", hex),
+    ].concat();
+    let adapter = Adapter::with_routes(&scheduler.endpoint, &routes).await;
+    for path in ["/custom", "/empty", "/omitted"] {
+        let response = reqwest::Client::new()
+            .post(format!("{}{path}", adapter.url))
+            .header("Content-Type", "text/example; charset=utf-8")
+            .header("X-Format", "one,two")
+            .header("x-format", "{\"format\":1}")
+            .header("Authorization", "Bearer opted-in-secret")
+            .header("Cookie", "session=opted-in-cookie")
+            .header("X-Invocation-Id", "untrusted-caller-id")
+            .body(b"\x00body\xff".to_vec())
+            .send()
+            .await
+            .unwrap();
+        let id = assert_binary_success(response, OUTPUT).await;
+        assert_ne!(id, "untrusted-caller-id");
+        let captured = scheduler.receive_rpc().await;
+        for name in [
+            "x-format",
+            "authorization",
+            "cookie",
+            "x-invocation-id",
+            "content-type",
+            "accept",
+        ] {
+            // gRPC's own content-type is independent of request metadata.
+            if name == "content-type" {
+                assert_ne!(
+                    captured.metadata().get(name).unwrap(),
+                    "text/example; charset=utf-8"
+                );
+            } else {
+                assert!(
+                    captured.metadata().get(name).is_none(),
+                    "HTTP header in gRPC metadata: {name}"
+                );
+            }
+        }
+        let invocation = captured.into_inner().invocation.unwrap();
+        assert_eq!(invocation.payload, b"\x00body\xff");
+        let context = invocation.context.unwrap();
+        assert_eq!(context.invocation_id, id);
+        let headers: serde_json::Value =
+            serde_json::from_str(&context.values["http.headers"]).unwrap();
+        let mut expected =
+            serde_json::json!({"accept": ["*/*"], "content-type": ["text/example; charset=utf-8"]});
+        if path == "/custom" {
+            expected["x-format"] = serde_json::json!(["one,two", "{\"format\":1}"]);
+            expected["authorization"] = serde_json::json!(["Bearer opted-in-secret"]);
+            expected["cookie"] = serde_json::json!(["session=opted-in-cookie"]);
+            expected["x-invocation-id"] = serde_json::json!(["untrusted-caller-id"]);
+        }
+        assert_eq!(headers, expected, "policy for {path}");
+    }
+}
+
+// Raw HTTP uses the same listener/scheduler seam, including bytes reqwest cannot express.
+async fn raw_header_request(adapter: &Adapter, headers: &[u8]) -> http::Response<Vec<u8>> {
+    let mut request =
+        b"POST /invoke HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nContent-Length: 7\r\n"
+            .to_vec();
+    request.extend_from_slice(headers);
+    request.extend_from_slice(b"\r\n\x00body\xff!");
+    raw_http_request(adapter, request).await
+}
+
+async fn raw_http_request(adapter: &Adapter, request: Vec<u8>) -> http::Response<Vec<u8>> {
+    let address = adapter.url.strip_prefix("http://").unwrap().to_owned();
+    let bytes = tokio::task::spawn_blocking(move || {
+        let mut stream = std::net::TcpStream::connect(address).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        stream
+            .set_write_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        stream.write_all(&request).unwrap();
+        let mut response = Vec::new();
+        stream.read_to_end(&mut response).unwrap();
+        response
+    })
+    .await
+    .unwrap();
+    let end = bytes
+        .windows(4)
+        .position(|bytes| bytes == b"\r\n\r\n")
+        .expect("HTTP response");
+    let head = std::str::from_utf8(&bytes[..end]).unwrap();
+    let mut lines = head.split("\r\n");
+    let status: u16 = lines
+        .next()
+        .unwrap()
+        .split(' ')
+        .nth(1)
+        .unwrap()
+        .parse()
+        .unwrap();
+    let mut response = http::Response::builder().status(status);
+    for line in lines {
+        let (name, value) = line.split_once(':').unwrap();
+        response = response.header(name, value.trim());
+    }
+    response.body(bytes[end + 4..].to_vec()).unwrap()
+}
+
+#[tokio::test]
+async fn connection_options_override_default_and_custom_headers_and_empty_maps_are_omitted() {
+    let mut scheduler = TestScheduler::start().await;
+    let routes = format!(
+        "{}custom_allow_headers = [\"X-Format\", \"Authorization\"]\n",
+        route("POST", "/invoke", DIGEST.strip_prefix("sha256:").unwrap())
+    );
+    let adapter = Adapter::with_routes(&scheduler.endpoint, &routes).await;
+    for (headers, expected) in [
+        ("", None),
+        (
+            "Accept: text/plain\r\nX-Format: custom\r\nAuthorization: Bearer secret\r\nConnection: aCcEpT, X-FORMAT\r\nConnection: AUTHORIZATION\r\n",
+            None,
+        ),
+        (
+            "Accept: text/plain\r\nContent-Type: text/example\r\nX-Format: custom\r\nConnection: X-FORMAT, aCcEpT\r\nConnection: keep-alive\r\n",
+            Some(serde_json::json!({"content-type": ["text/example"]})),
+        ),
+    ] {
+        let response = raw_header_request(&adapter, headers.as_bytes()).await;
+        assert_eq!(response.status(), 200);
+        assert_eq!(response.body(), OUTPUT);
+        let invocation = scheduler.receive().await.invocation.unwrap();
+        assert_eq!(invocation.payload, b"\x00body\xff!");
+        let context = invocation.context.unwrap();
+        assert_eq!(context.invocation_id, response.headers()["x-invocation-id"]);
+        let actual = context
+            .values
+            .get("http.headers")
+            .map(|text| serde_json::from_str::<serde_json::Value>(text).unwrap());
+        assert_eq!(actual, expected);
+    }
+}
+
+async fn assert_header_error(
+    response: http::Response<Vec<u8>>,
+    adapter: &mut Adapter,
+    scheduler: &mut TestScheduler,
+    status: u16,
+    code: &str,
+) -> String {
+    assert_eq!(response.status(), status);
+    assert_eq!(response.headers()["content-type"], "application/json");
+    let id = response.headers()["x-invocation-id"]
+        .to_str()
+        .unwrap()
+        .to_owned();
+    uuid::Uuid::parse_str(&id).unwrap();
+    assert_eq!(
+        response.body(),
+        format!(r#"{{"error":"{code}"}}"#).as_bytes()
+    );
+    let diagnostic = adapter.failure_log(&id).await;
+    assert!(diagnostic.contains(code));
+    for value in [
+        "value-sentinel",
+        "caller-controlled",
+        "cookie-sentinel",
+        "Bearer",
+        "secret-sentinel",
+    ] {
+        assert!(
+            !diagnostic.contains(value),
+            "header validation leaked values: {diagnostic}"
+        );
+    }
+    assert!(matches!(
+        scheduler.invocations.try_recv(),
+        Err(mpsc::error::TryRecvError::Empty)
+    ));
+    id
+}
+
+#[tokio::test]
+async fn only_eligible_headers_require_utf8_and_validation_errors_do_not_disclose_values() {
+    let mut scheduler = TestScheduler::start().await;
+    let routes = format!(
+        "{}custom_allow_headers = [\"X-Format\"]\n",
+        route("POST", "/invoke", DIGEST.strip_prefix("sha256:").unwrap())
+    );
+    let mut adapter = Adapter::with_routes(&scheduler.endpoint, &routes).await;
+    let mut ids = std::collections::HashSet::new();
+    for name in [
+        "Content-Type",
+        "Accept",
+        "Accept-Language",
+        "Content-Language",
+        "Content-Encoding",
+        "X-Format",
+    ] {
+        let mut headers = format!("{name}: value-sentinel").into_bytes();
+        headers.extend_from_slice(b"\xff\r\nAuthorization: Bearer secret-sentinel\r\nCookie: cookie-sentinel\r\nX-Invocation-Id: caller-controlled\r\n");
+        let response = raw_header_request(&adapter, &headers).await;
+        let id =
+            assert_header_error(response, &mut adapter, &mut scheduler, 400, "bad_request").await;
+        assert!(ids.insert(id));
+    }
+    let response = raw_header_request(
+        &adapter,
+        "Content-Type: text/café\r\nX-Format: 日本語\r\n".as_bytes(),
+    )
+    .await;
+    assert_eq!(response.status(), 200);
+    let context = scheduler
+        .receive()
+        .await
+        .invocation
+        .unwrap()
+        .context
+        .unwrap();
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&context.values["http.headers"]).unwrap(),
+        serde_json::json!({"content-type": ["text/café"], "x-format": ["日本語"]})
+    );
+    // Neither excluded binary values, excess repetitions nor large excluded values consume limits.
+    let mut headers = b"Content-Type: \xff\r\nX-Format: \xff\r\nConnection: CONTENT-TYPE, x-format, ACCEPT\r\nAuthorization: \xff\r\nX-Arbitrary: \xff\r\n".to_vec();
+    for _ in 0..17 {
+        headers.extend_from_slice(b"X-Format: value-sentinel\r\nAccept: value-sentinel\r\n");
+    }
+    headers.extend_from_slice(
+        format!(
+            "X-Arbitrary: {}\r\nAccept: {}\r\n",
+            "x".repeat(9000),
+            "x".repeat(9000)
+        )
+        .as_bytes(),
+    );
+    let response = raw_header_request(&adapter, &headers).await;
+    assert_eq!(response.status(), 200);
+    assert_eq!(response.body(), OUTPUT);
+    let invocation = scheduler.receive().await.invocation.unwrap();
+    assert_eq!(invocation.payload, b"\x00body\xff!");
+    assert!(
+        !invocation
+            .context
+            .unwrap()
+            .values
+            .contains_key("http.headers")
+    );
+}
+
+#[tokio::test]
+async fn forwarded_headers_accept_sixteen_values_and_reject_seventeen_without_dispatch() {
+    let mut scheduler = TestScheduler::start().await;
+    let routes = format!(
+        "{}custom_allow_headers = [\"X-Format\", \"x-FORMAT\", \"Accept\"]\n",
+        route("POST", "/invoke", DIGEST.strip_prefix("sha256:").unwrap())
+    );
+    let mut adapter = Adapter::with_routes(&scheduler.endpoint, &routes).await;
+    let mut ids = std::collections::HashSet::new();
+    for name in ["Accept", "X-Format"] {
+        for count in [16, 17] {
+            let values: Vec<_> = (0..count).map(|i| format!("value-sentinel-{i}")).collect();
+            let mut headers = String::new();
+            for (i, value) in values.iter().enumerate() {
+                headers.push_str(&format!(
+                    "{}: {value}\r\n",
+                    if i % 2 == 0 {
+                        name.to_owned()
+                    } else {
+                        name.to_lowercase()
+                    }
+                ));
+            }
+            headers.push_str("X-Invocation-Id: caller-controlled\r\nAuthorization: Bearer secret-sentinel\r\nCookie: cookie-sentinel\r\n");
+            let response = raw_header_request(&adapter, headers.as_bytes()).await;
+            if count == 16 {
+                assert_eq!(response.status(), 200);
+                assert_eq!(response.body(), OUTPUT);
+                let context = scheduler
+                    .receive()
+                    .await
+                    .invocation
+                    .unwrap()
+                    .context
+                    .unwrap();
+                let forwarded: serde_json::Value =
+                    serde_json::from_str(&context.values["http.headers"]).unwrap();
+                assert_eq!(forwarded, serde_json::json!({name.to_lowercase(): values}));
+            } else {
+                let id = assert_header_error(
+                    response,
+                    &mut adapter,
+                    &mut scheduler,
+                    431,
+                    "request_header_fields_too_large",
+                )
+                .await;
+                assert!(ids.insert(id));
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn serialized_header_budget_is_inclusive_and_counts_escaping_and_default_plus_custom_values()
+{
+    let mut scheduler = TestScheduler::start().await;
+    let routes = format!(
+        "{}custom_allow_headers = [\"X-Format\"]\n",
+        route("POST", "/invoke", DIGEST.strip_prefix("sha256:").unwrap())
+    );
+    let mut adapter = Adapter::with_routes(&scheduler.endpoint, &routes).await;
+    // Independently written compact JSON fixtures count punctuation, escaping, and UTF-8 bytes.
+    for (name, companion, json_prefix) in [
+        (
+            "Accept",
+            "",
+            "{\"accept\":[\"value-sentinel\\\"\\\\\\t日本語",
+        ),
+        (
+            "X-Format",
+            "",
+            "{\"x-format\":[\"value-sentinel\\\"\\\\\\t日本語",
+        ),
+        (
+            "X-Format",
+            "Accept: text/plain\r\n",
+            "{\"accept\":[\"text/plain\"],\"x-format\":[\"value-sentinel\\\"\\\\\\t日本語",
+        ),
+    ] {
+        let suffix = "\"]}";
+        let padding = 8192 - json_prefix.len() - suffix.len();
+        for extra in [0, 1] {
+            let value = format!("value-sentinel\"\\\t日本語{}", "x".repeat(padding + extra));
+            let headers = format!(
+                "{companion}{name}: {value}\r\nX-Invocation-Id: caller-controlled\r\nAuthorization: Bearer secret-sentinel\r\nCookie: cookie-sentinel\r\n"
+            );
+            let response = raw_header_request(&adapter, headers.as_bytes()).await;
+            if extra == 0 {
+                assert_eq!(response.status(), 200);
+                assert_eq!(response.body(), OUTPUT);
+                let context = scheduler
+                    .receive()
+                    .await
+                    .invocation
+                    .unwrap()
+                    .context
+                    .unwrap();
+                let text = &context.values["http.headers"];
+                assert_eq!(text.len(), 8192);
+                let mut expected = serde_json::json!({name.to_lowercase(): [value]});
+                if !companion.is_empty() {
+                    expected["accept"] = serde_json::json!(["text/plain"]);
+                }
+                assert_eq!(
+                    serde_json::from_str::<serde_json::Value>(text).unwrap(),
+                    expected
+                );
+            } else {
+                assert_header_error(
+                    response,
+                    &mut adapter,
+                    &mut scheduler,
+                    431,
+                    "request_header_fields_too_large",
+                )
+                .await;
+            }
+        }
+    }
+}
+
+fn assert_only_client_accept_header(values: &std::collections::HashMap<String, String>) {
+    // reqwest supplies Accept: */* even when the caller adds no explicit headers.
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&values["http.headers"]).unwrap(),
+        serde_json::json!({"accept": ["*/*"]})
+    );
+}
+
+#[tokio::test]
+async fn transfer_framing_and_trailers_do_not_become_context_payload_or_grpc_metadata() {
+    let mut scheduler = TestScheduler::start().await;
+    let adapter = Adapter::start(&scheduler.endpoint).await;
+    let response = raw_http_request(&adapter, b"POST /invoke HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nTransfer-Encoding: chunked\r\nTrailer: X-Trailer\r\n\r\n3\r\n\x00bo\r\n4\r\ndy\xff!\r\n0\r\nX-Trailer: trailer-secret-sentinel\r\n\r\n".to_vec()).await;
+    assert_eq!(response.status(), 200);
+    assert_eq!(response.body(), OUTPUT);
+    let captured = scheduler.receive_rpc().await;
+    assert!(captured.metadata().get("transfer-encoding").is_none());
+    assert!(captured.metadata().get("content-length").is_none());
+    assert!(captured.metadata().get("x-trailer").is_none());
+    assert!(
+        captured
+            .metadata()
+            .get("trailer")
+            .is_none_or(|value| value != "X-Trailer")
+    );
+    let invocation = captured.into_inner().invocation.unwrap();
+    assert_eq!(invocation.payload, b"\x00body\xff!");
+    let context = invocation.context.unwrap();
+    assert_eq!(context.invocation_id, response.headers()["x-invocation-id"]);
+    assert_eq!(context.values.len(), 3);
+    assert!(!context.values.contains_key("http.headers"));
 }
